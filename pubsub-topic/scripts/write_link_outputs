@@ -19,12 +19,15 @@ if ! OUT=$(tofu output -json 2>&1); then
   exit 1
 fi
 
+# A publish-only link has no subscription: leave those attributes out rather
+# than send "". subscription is exported as PUBSUB_SUBSCRIPTION, and the
+# platform fails the link when it gets an empty parameter value.
 ATTRS=$(printf '%s' "$OUT" | jq -c '{
   granted_to: (.granted_to.value // []),
   roles: (.roles.value // []),
   subscription: (.subscription.value // ""),
   dead_letter_subscription: (.dead_letter_subscription.value // "")
-}')
+} | with_entries(select(.value != ""))')
 if [ "$(echo "$ATTRS" | jq '.granted_to | length')" -eq 0 ]; then
   echo "ERROR: no granted_to output; link attributes NOT patched" >&2
   exit 1
