@@ -38,7 +38,7 @@ module "publish" {
   package_slug     = "np-gcp-pubsub-topic"
   service_name     = "GCP Pub/Sub Topic"
   service_path     = "pubsub-topic"
-  image_repository = "nullplatform/agent-plugins/services/gcp-pubsub"
+  image_repository = "nullplatform/agent-plugins/services/gcp-pub-sub"
   local_specs_path = abspath("${path.module}/..")
   available_links  = ["connect"]
 }

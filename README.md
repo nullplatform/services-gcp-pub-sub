@@ -169,7 +169,7 @@ Set in this repository:
 
 | Name | Kind | Value |
 |---|---|---|
-| `AWS_ROLE_ARN_ECR_PUSH` | secret | the publisher role ARN for `agent-plugins/services/gcp-pubsub`, created by the agent-plugins registration |
+| `AWS_ROLE_ARN_ECR_PUSH` | secret | the publisher role ARN for `agent-plugins/services/gcp-pub-sub`, created by the agent-plugins registration |
 | `NP_ARTIFACT_NRN` | variable | the NRN of the organization that owns the artifacts |
 | `PACKAGE_STATE_AWS_ACCOUNT_ID`, `PACKAGE_TFSTATE_BUCKET`, `PACKAGE_TFSTATE_REGION` | organization secrets | where the publish stack keeps its state; the state role is `github-actions-<repository>-package-state` in that account, by convention |
 
