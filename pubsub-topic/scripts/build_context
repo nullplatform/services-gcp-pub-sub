@@ -1,0 +1,437 @@
+#!/bin/bash
+set -euo pipefail
+
+# ---------------------------------------------------------------------------
+# build_context: turns the nullplatform notification into the OpenTofu inputs
+# for a topic action, and on link actions also exports the LINK_* values that
+# build_permissions_context reads next.
+#
+# Creates nothing and calls no cloud CLI: it only derives names and paths. The
+# tfstate bucket must already exist (the install creates it).
+# ---------------------------------------------------------------------------
+
+# $VALUES is a FILE PATH (np service workflow exec --values), not content.
+yaml_value() {
+  local key="$1" file="$2" raw val
+  raw=$(grep "^${key}:" "$file" 2>/dev/null | head -1) || true
+  [ -z "$raw" ] && { echo ""; return 0; }
+  val="${raw#*:}"
+  val="${val#"${val%%[![:space:]]*}"}"
+  case "$val" in
+    '"'*) val="${val#\"}"; val="${val%%\"*}" ;;
+    "'"*) val="${val#\'}"; val="${val%%\'*}" ;;
+    *) val="${val%%#*}"; val="${val%"${val##*[![:space:]]}"}" ;;
+  esac
+  echo "$val"
+}
+
+first_non_empty() {
+  local v
+  for v in "$@"; do
+    if [ -n "$v" ] && [ "$v" != "null" ]; then echo "$v"; return 0; fi
+  done
+  echo ""
+}
+
+# --- Service identity -------------------------------------------------------
+
+SERVICE_ID=$(echo "$CONTEXT" | jq -r '.service.id // ""')
+# The notification's service carries its slug (from the name given at creation),
+# not the name itself; .service.name is kept as a fallback.
+SERVICE_NAME=$(echo "$CONTEXT" | jq -r '.service.slug // .service.name // ""')
+
+if [[ ! "$SERVICE_ID" =~ ^[A-Za-z0-9-]+$ ]]; then
+  echo "ERROR: invalid or missing .service.id '${SERVICE_ID}'" >&2
+  exit 1
+fi
+
+# Stored attributes merged with this action's parameters; parameters win.
+SERVICE_ATTRS=$(echo "$CONTEXT" | jq -c '(.service.attributes // {}) * (.parameters // {})')
+STORED_ATTRS=$(echo "$CONTEXT" | jq -c '.service.attributes // {}')
+
+TOPIC_NAME_RE='[A-Za-z][A-Za-z0-9._~+%-]{2,254}'
+PROJECT_RE='[a-z][a-z0-9-]{4,28}[a-z0-9]'
+_sid=$(printf '%s' "$SERVICE_ID" | tr '[:upper:]' '[:lower:]' | tr -cd 'a-z0-9' | cut -c1-8)
+_slug=$(printf '%s' "$SERVICE_NAME" | tr '[:upper:]' '[:lower:]' | tr -c 'a-z0-9\n' '-' | tr -s '-' | sed 's/^-//; s/-$//' | cut -c1-40 | sed 's/-$//')
+_slug="${_slug:-topic}"
+
+# --- Mode: create a topic, or import an existing one -----------------------
+# Both the mode and an imported topic are fixed at creation: the stored values
+# win over .parameters, so an update can never re-point the service (and the
+# access its links grant) at another topic.
+STORED_MODE=$(echo "$STORED_ATTRS" | jq -r '.mode // ""')
+MODE=$(first_non_empty "$STORED_MODE" "$(echo "$SERVICE_ATTRS" | jq -r '.mode // ""')" "create")
+if [[ ! "$MODE" =~ ^(create|import)$ ]]; then
+  echo "ERROR: invalid mode '${MODE}' (create or import)" >&2
+  exit 1
+fi
+REQUESTED_MODE=$(echo "$CONTEXT" | jq -r '.parameters.mode // ""')
+if [ -n "$STORED_MODE" ] && [ -n "$REQUESTED_MODE" ] && [ "$REQUESTED_MODE" != "$STORED_MODE" ]; then
+  echo "ERROR: the service was created with mode '${STORED_MODE}'; it cannot change to '${REQUESTED_MODE}'. Create another service instead." >&2
+  exit 1
+fi
+
+TOPIC_NAME=""
+EXISTING_TOPIC=""
+STORED_TOPIC=$(echo "$STORED_ATTRS" | jq -r '.topic_id // ""')
+if [ "$MODE" = "create" ]; then
+  # Derived once, then pinned: a new name would mean a new, empty topic. Only a
+  # name this service issued for this service id is accepted from the stored
+  # attributes, since they can be written through the API.
+  if [ -n "$STORED_TOPIC" ]; then
+    _stored_name="${STORED_TOPIC##*/}"
+    if [[ ! "$STORED_TOPIC" =~ ^projects/${PROJECT_RE}/topics/${TOPIC_NAME_RE}$ ]] \
+       || [[ "$_stored_name" != np-ps-* ]] || [[ "$_stored_name" != *"-${_sid}" ]]; then
+      echo "ERROR: stored topic_id '${STORED_TOPIC}' was not issued by this service" >&2
+      exit 1
+    fi
+    TOPIC_NAME="$_stored_name"
+  else
+    TOPIC_NAME="np-ps-${_slug}-${_sid}"
+  fi
+  if [[ ! "$TOPIC_NAME" =~ ^${TOPIC_NAME_RE}$ ]]; then
+    echo "ERROR: '${TOPIC_NAME}' is not a valid topic name" >&2
+    exit 1
+  fi
+else
+  EXISTING_TOPIC=$(first_non_empty "$STORED_TOPIC" "$(echo "$SERVICE_ATTRS" | jq -r '.existing_topic // ""')")
+  REQUESTED_TOPIC=$(echo "$CONTEXT" | jq -r '.parameters.existing_topic // ""')
+  if [ -n "$STORED_TOPIC" ] && [ -n "$REQUESTED_TOPIC" ] && [ "$REQUESTED_TOPIC" != "$STORED_TOPIC" ]; then
+    echo "ERROR: the service imports '${STORED_TOPIC}'; it cannot change to '${REQUESTED_TOPIC}'. Create another service instead." >&2
+    exit 1
+  fi
+  if [[ ! "$EXISTING_TOPIC" =~ ^projects/${PROJECT_RE}/topics/${TOPIC_NAME_RE}$ ]]; then
+    echo "ERROR: existing_topic '${EXISTING_TOPIC}' must be projects/<project>/topics/<name>" >&2
+    exit 1
+  fi
+fi
+
+MESSAGE_RETENTION_DAYS=$(echo "$SERVICE_ATTRS" | jq -r '.message_retention_days // 0')
+RESTRICT_TO_REGION=$(echo "$SERVICE_ATTRS" | jq -r 'if has("restrict_to_region") then .restrict_to_region else true end')
+if [[ ! "$MESSAGE_RETENTION_DAYS" =~ ^[0-9]+$ ]] || [ "$MESSAGE_RETENTION_DAYS" -gt 31 ]; then
+  echo "ERROR: invalid message_retention_days '${MESSAGE_RETENTION_DAYS}' (0 to 31)" >&2
+  exit 1
+fi
+if [[ ! "$RESTRICT_TO_REGION" =~ ^(true|false)$ ]]; then
+  echo "ERROR: invalid boolean '${RESTRICT_TO_REGION}' for restrict_to_region" >&2
+  exit 1
+fi
+
+# --- GCP placement: values.yaml -> cloud-providers provider -> environment --
+
+V_PROJECT=$(yaml_value "project_id" "$VALUES")
+V_LOCATION=$(yaml_value "location" "$VALUES")
+V_TF_BUCKET=$(yaml_value "tfstate_bucket" "$VALUES")
+PLACEMENT_NRN=$(echo "$CONTEXT" | jq -r '.service.nrn // .link.scope.nrn // .entity_nrn // ""' 2>/dev/null) || PLACEMENT_NRN=""
+PLACEMENT_DIMENSIONS=$(echo "$CONTEXT" | jq -r '
+  (.service.dimensions // .link.dimensions // {})
+  | if type == "object" and length > 0 then [ to_entries[] | "\(.key):\(.value)" ] | join(",") else empty end' 2>/dev/null) || PLACEMENT_DIMENSIONS=""
+
+PROVIDER_ATTRS='{}'
+if [ -n "$PLACEMENT_NRN" ]; then
+  # --limit is not accepted together with --categories.
+  PROVIDER_ATTRS=$(np provider list --nrn "$PLACEMENT_NRN" --categories cloud-providers \
+    ${PLACEMENT_DIMENSIONS:+--dimensions "$PLACEMENT_DIMENSIONS"} --format json 2>/dev/null \
+    | jq -c '(.results // [])[0].attributes // {}' 2>/dev/null) || PROVIDER_ATTRS='{}'
+  [ -z "$PROVIDER_ATTRS" ] && PROVIDER_ATTRS='{}'
+fi
+
+PROJECT_ID=$(first_non_empty "$V_PROJECT" "$(echo "$PROVIDER_ATTRS" | jq -r '.project.id // ""')" "${SERVICES_GCP_PROJECT:-}" "${GOOGLE_CLOUD_PROJECT:-}")
+LOCATION=$(first_non_empty "$V_LOCATION" "$(echo "$PROVIDER_ATTRS" | jq -r '.services.region // ""')" "${SERVICES_GCP_REGION:-}")
+TFSTATE_BUCKET=$(first_non_empty "$V_TF_BUCKET" "$(echo "$PROVIDER_ATTRS" | jq -r '.services.tfstate.bucket // ""')" "${SERVICES_TFSTATE_BUCKET:-}")
+
+# The configured project is authoritative. Service attributes can be written
+# through the API, so a stored project that differs is refused, never followed.
+STORED_PROJECT=$(echo "$STORED_ATTRS" | jq -r '.project_id // ""')
+if [ -n "$STORED_PROJECT" ] && [ "$STORED_PROJECT" != "$PROJECT_ID" ]; then
+  echo "ERROR: the service is recorded in project '${STORED_PROJECT}', but the configuration resolves '${PROJECT_ID}'. Refusing to act on another project." >&2
+  exit 1
+fi
+
+if [[ ! "$PROJECT_ID" =~ ^${PROJECT_RE}$ ]]; then
+  echo "ERROR: project_id '${PROJECT_ID}' is missing or invalid (values.yaml, provider .project.id, \$SERVICES_GCP_PROJECT, \$GOOGLE_CLOUD_PROJECT)" >&2
+  exit 1
+fi
+if [[ ! "$TFSTATE_BUCKET" =~ ^[a-z0-9][a-z0-9._-]{1,61}[a-z0-9]$ ]]; then
+  echo "ERROR: tfstate_bucket '${TFSTATE_BUCKET}' is missing or invalid (values.yaml, provider .services.tfstate.bucket, \$SERVICES_TFSTATE_BUCKET)" >&2
+  exit 1
+fi
+if [[ ! "$LOCATION" =~ ^[a-z0-9-]+$ ]]; then
+  echo "ERROR: location '${LOCATION}' is missing or invalid (values.yaml, provider .services.region, \$SERVICES_GCP_REGION)" >&2
+  exit 1
+fi
+
+# Import: only topics the platform allows (scripts/import_policy).
+if [ "$MODE" = "import" ]; then
+  # shellcheck source=/dev/null
+  source "$SERVICE_PATH/scripts/import_policy"
+  if ! import_allowed "$EXISTING_TOPIC" "$PROJECT_ID" "$VALUES"; then
+    echo "ERROR: the topic cannot be imported (see the message above)" >&2
+    exit 1
+  fi
+fi
+
+# CMEK: platform configuration only, never from the service's attributes.
+KMS_KEY_NAME=$(first_non_empty "$(yaml_value "kms_key_name" "$VALUES")" "${PUBSUB_KMS_KEY_NAME:-}")
+if [ -n "$KMS_KEY_NAME" ] && [[ ! "$KMS_KEY_NAME" =~ ^projects/${PROJECT_RE}/locations/[a-z0-9-]+/keyRings/[A-Za-z0-9_-]{1,63}/cryptoKeys/[A-Za-z0-9_-]{1,63}$ ]]; then
+  echo "ERROR: kms_key_name '${KMS_KEY_NAME}' must be projects/<project>/locations/<location>/keyRings/<ring>/cryptoKeys/<key>" >&2
+  exit 1
+fi
+
+if [ "$MODE" = "create" ]; then
+  echo "Topic: projects/${PROJECT_ID}/topics/${TOPIC_NAME} (retention=${MESSAGE_RETENTION_DAYS}d, region-only=${RESTRICT_TO_REGION}:${LOCATION}, encryption=${KMS_KEY_NAME:-google-managed})"
+else
+  echo "Topic: ${EXISTING_TOPIC} (imported; the service never changes or deletes it)"
+fi
+
+# --- tfstate: shared bucket, one prefix per service ------------------------
+
+TFSTATE_PREFIX="pubsub-topic/${SERVICE_ID}/deployment"
+OUTPUT_DIR="/tmp/np-service-${SERVICE_ID}"
+mkdir -p "$OUTPUT_DIR"
+TOFU_MODULE_DIR="$SERVICE_PATH/deployment"
+
+cat > "${OUTPUT_DIR}/backend.hcl" <<EOT
+bucket = "${TFSTATE_BUCKET}"
+prefix = "${TFSTATE_PREFIX}"
+EOT
+TOFU_INIT_VARIABLES=""
+
+LABELS=$(echo "$CONTEXT" | jq -c '.tags // {}
+  | with_entries(.key |= (ascii_downcase | gsub("[^a-z0-9_-]"; "_") | .[0:63])
+                 | .value |= (tostring | ascii_downcase | gsub("[^a-z0-9_-]"; "_") | .[0:63]))
+  | with_entries(select(.key | test("^[a-z]")))')
+
+TOFU_VARIABLES=$(jq -nc \
+  --arg service_id "$SERVICE_ID" --arg mode "$MODE" \
+  --arg topic_name "$TOPIC_NAME" --arg existing_topic "$EXISTING_TOPIC" \
+  --arg project_id "$PROJECT_ID" --arg location "$LOCATION" \
+  --argjson message_retention_days "$MESSAGE_RETENTION_DAYS" \
+  --argjson restrict_to_region "$RESTRICT_TO_REGION" \
+  --arg kms_key_name "$KMS_KEY_NAME" \
+  --argjson labels "$LABELS" \
+  '{service_id: $service_id, mode: $mode, topic_name: $topic_name, existing_topic: $existing_topic,
+    project_id: $project_id, location: $location, message_retention_days: $message_retention_days,
+    restrict_to_region: $restrict_to_region, kms_key_name: $kms_key_name, labels: $labels}')
+
+export SERVICE_ID SERVICE_NAME MODE TOPIC_NAME EXISTING_TOPIC PROJECT_ID LOCATION TFSTATE_BUCKET TFSTATE_PREFIX LABELS KMS_KEY_NAME
+export OUTPUT_DIR TOFU_MODULE_DIR TOFU_INIT_VARIABLES TOFU_VARIABLES
+
+# --- Link context (link workflows only) ------------------------------------
+
+if [ "${ACTION_SOURCE:-}" = "link" ]; then
+  LINK_ID=$(echo "$CONTEXT" | jq -r '.link.id // ""')
+  if [[ ! "$LINK_ID" =~ ^[A-Za-z0-9-]+$ ]]; then
+    echo "ERROR: invalid or missing .link.id '${LINK_ID}'" >&2
+    exit 1
+  fi
+  # The linking app, not the one that owns the service.
+  APPLICATION_ID=$(echo "$CONTEXT" | jq -r '
+    ((.link.entity.nrn // "") | capture("application=(?<id>[0-9]+)").id) //
+    ((.link.entity_nrn // "") | capture("application=(?<id>[0-9]+)").id) //
+    .tags.application_id //
+    ((.entity_nrn // "") | capture("application=(?<id>[0-9]+)").id) //
+    ""')
+  if [[ ! "$APPLICATION_ID" =~ ^[0-9]+$ ]]; then
+    echo "ERROR: could not resolve the application of link ${LINK_ID}" >&2
+    exit 1
+  fi
+
+  LINK_ATTRS=$(echo "$CONTEXT" | jq -c '(.link.attributes // {}) * (.parameters // {})')
+  STORED_LINK_ATTRS=$(echo "$CONTEXT" | jq -c '.link.attributes // {}')
+  LINK_ACCESS=$(echo "$LINK_ATTRS" | jq -r '.access // "publish"')
+  if [[ ! "$LINK_ACCESS" =~ ^(publish|subscribe|publish-subscribe)$ ]]; then
+    echo "ERROR: invalid access '${LINK_ACCESS}' (publish, subscribe or publish-subscribe)" >&2
+    exit 1
+  fi
+
+  # Subscription settings; read even for publish so a later switch to subscribe
+  # finds them validated the same way.
+  LINK_DELIVERY=$(echo "$LINK_ATTRS" | jq -r '.delivery // "pull"')
+  LINK_PUSH_ENDPOINT=$(echo "$LINK_ATTRS" | jq -r '.push_endpoint // ""')
+  LINK_ACK_DEADLINE=$(echo "$LINK_ATTRS" | jq -r '.ack_deadline_seconds // 60')
+  LINK_RETENTION_DAYS=$(echo "$LINK_ATTRS" | jq -r '.message_retention_days // 7')
+  LINK_ORDERING=$(echo "$LINK_ATTRS" | jq -r '.enable_message_ordering // false')
+  LINK_EXACTLY_ONCE=$(echo "$LINK_ATTRS" | jq -r '.enable_exactly_once_delivery // false')
+  LINK_DLQ_ATTEMPTS=$(echo "$LINK_ATTRS" | jq -r '.dead_letter_max_attempts // 0')
+  # filter and ordering are fixed at creation (changing them recreates the
+  # subscription and drops its backlog): the stored values win.
+  LINK_FILTER=$(echo "$STORED_LINK_ATTRS" | jq -r 'if has("filter") then .filter else empty end')
+  [ -z "$LINK_FILTER" ] && LINK_FILTER=$(echo "$LINK_ATTRS" | jq -r '.filter // ""')
+  if [ "$(echo "$STORED_LINK_ATTRS" | jq 'has("enable_message_ordering")')" = "true" ]; then
+    LINK_ORDERING=$(echo "$STORED_LINK_ATTRS" | jq -r '.enable_message_ordering')
+  fi
+
+  if [[ ! "$LINK_DELIVERY" =~ ^(pull|push)$ ]]; then
+    echo "ERROR: invalid delivery '${LINK_DELIVERY}' (pull or push)" >&2
+    exit 1
+  fi
+  if [ "$LINK_DELIVERY" = "push" ] && [[ "$LINK_ACCESS" != publish ]] && [[ ! "$LINK_PUSH_ENDPOINT" =~ ^https://[^[:space:]]+$ ]]; then
+    echo "ERROR: delivery push needs push_endpoint, an https:// URL (got '${LINK_PUSH_ENDPOINT}')" >&2
+    exit 1
+  fi
+  if [ "$LINK_DELIVERY" = "push" ] && [ "$LINK_EXACTLY_ONCE" = "true" ] && [[ "$LINK_ACCESS" != publish ]]; then
+    echo "ERROR: exactly-once delivery works with pull only; turn it off or use delivery pull" >&2
+    exit 1
+  fi
+  if [[ ! "$LINK_ACK_DEADLINE" =~ ^[0-9]+$ ]] || [ "$LINK_ACK_DEADLINE" -lt 10 ] || [ "$LINK_ACK_DEADLINE" -gt 600 ]; then
+    echo "ERROR: invalid ack_deadline_seconds '${LINK_ACK_DEADLINE}' (10 to 600)" >&2
+    exit 1
+  fi
+  if [[ ! "$LINK_RETENTION_DAYS" =~ ^[0-9]+$ ]] || [ "$LINK_RETENTION_DAYS" -lt 1 ] || [ "$LINK_RETENTION_DAYS" -gt 7 ]; then
+    echo "ERROR: invalid message_retention_days '${LINK_RETENTION_DAYS}' (1 to 7)" >&2
+    exit 1
+  fi
+  if [[ ! "$LINK_DLQ_ATTEMPTS" =~ ^[0-9]+$ ]] || { [ "$LINK_DLQ_ATTEMPTS" -ne 0 ] && { [ "$LINK_DLQ_ATTEMPTS" -lt 5 ] || [ "$LINK_DLQ_ATTEMPTS" -gt 100 ]; }; }; then
+    echo "ERROR: invalid dead_letter_max_attempts '${LINK_DLQ_ATTEMPTS}' (0 to turn it off, or 5 to 100)" >&2
+    exit 1
+  fi
+  for _b in "$LINK_ORDERING" "$LINK_EXACTLY_ONCE"; do
+    if [[ ! "$_b" =~ ^(true|false)$ ]]; then
+      echo "ERROR: invalid boolean '${_b}' for enable_message_ordering or enable_exactly_once_delivery" >&2
+      exit 1
+    fi
+  done
+  if [ "${#LINK_FILTER}" -gt 256 ]; then
+    echo "ERROR: filter is longer than 256 characters" >&2
+    exit 1
+  fi
+
+  # The link's subscription (and its -dlq): named after the service and the
+  # link, so two links never share one and the name says where it comes from.
+  _lid=$(printf '%s' "$LINK_ID" | tr '[:upper:]' '[:lower:]' | tr -cd 'a-z0-9' | cut -c1-8)
+  LINK_SUBSCRIPTION_NAME="np-ps-${_slug}-${_sid}-${_lid}"
+
+  PUSH_SERVICE_ACCOUNT=$(first_non_empty "$(yaml_value "push_service_account" "$VALUES")" "${PUBSUB_PUSH_SERVICE_ACCOUNT:-}")
+  if [ -n "$PUSH_SERVICE_ACCOUNT" ] && [[ ! "$PUSH_SERVICE_ACCOUNT" =~ ^[a-z][a-z0-9-]{4,28}[a-z0-9]@[a-z0-9.-]+\.iam\.gserviceaccount\.com$ ]]; then
+    echo "ERROR: push_service_account '${PUSH_SERVICE_ACCOUNT}' is not a service account email" >&2
+    exit 1
+  fi
+  if [ "$LINK_DELIVERY" = "push" ] && [[ "$LINK_ACCESS" != publish ]] && [ -z "$PUSH_SERVICE_ACCOUNT" ]; then
+    echo "WARNING: push_service_account is not set: push requests to ${LINK_PUSH_ENDPOINT} carry no token, so the endpoint cannot verify they come from Pub/Sub." >&2
+  fi
+
+  # Who gets the role: the Kubernetes service account the scopes create for
+  # this app and environment when they run with IAM.MODE gke (nullplatform/scopes),
+  # np-<application id>-<environment>, in the namespace the app's scopes run in.
+  # The name is derived, not looked up: the binding can exist before the service
+  # account does, and every scope of the app in that environment shares it.
+  # app_k8s_namespace mirrors the scopes' cluster.namespace: a fixed name, or a
+  # pattern rendered below.
+  # Both settings resolve values.yaml -> worker environment -> default, so an
+  # organization can set them in its IaC only (the agent's extra_envs).
+  APP_K8S_NAMESPACE_CONFIG=$(first_non_empty "$(yaml_value "app_k8s_namespace" "$VALUES")" "${PUBSUB_APP_K8S_NAMESPACE:-}" "nullplatform")
+  # identity_dimension: the dimension whose value names the identity. It must be
+  # the dimension the scopes' IAM (IAM.MODE gke) names the service account by.
+  IDENTITY_DIMENSION=$(first_non_empty "$(yaml_value "identity_dimension" "$VALUES")" "${PUBSUB_IDENTITY_DIMENSION:-}" "environment")
+  if [[ ! "$IDENTITY_DIMENSION" =~ ^[A-Za-z0-9_-]+$ ]]; then
+    echo "ERROR: invalid identity_dimension '${IDENTITY_DIMENSION}' (a dimension key: letters, digits, '_' and '-')" >&2
+    exit 1
+  fi
+
+  APP_K8S_NAMESPACE=""
+  LINK_ENVIRONMENT=""
+  APP_K8S_SERVICE_ACCOUNT=""
+  if [ "$(echo "$CONTEXT" | jq -r '.type // ""')" != "delete" ]; then
+    # The environment (the identity_dimension value): the link's own dimensions (a link to dimensions), else the
+    # dimensions of the scope it is linked to, from the notification or, when the
+    # notification carries only the scope id, from the API. An unlink needs none:
+    # destroy revokes what the link's state holds.
+    LINK_SCOPE_ID=$(echo "$CONTEXT" | jq -r '.link.scope.id // "" | tostring')
+    LINK_SCOPE=$(echo "$CONTEXT" | jq -c '.link.scope // {} | if type == "object" then . else {} end')
+    LINK_ENVIRONMENT=$(echo "$CONTEXT" | jq -r --arg d "$IDENTITY_DIMENSION" '.link.dimensions[$d] // .link.scope.dimensions[$d] // ""')
+    if [ -z "$LINK_ENVIRONMENT" ] && [ -n "$LINK_SCOPE_ID" ]; then
+      if [[ ! "$LINK_SCOPE_ID" =~ ^[0-9]+$ ]]; then
+        echo "ERROR: invalid .link.scope.id '${LINK_SCOPE_ID}'" >&2
+        exit 1
+      fi
+      if ! SCOPE_OUT=$(np scope read --id "$LINK_SCOPE_ID" --format json 2>&1); then
+        echo "ERROR: could not read scope ${LINK_SCOPE_ID} of link ${LINK_ID}: ${SCOPE_OUT}" >&2
+        exit 1
+      fi
+      LINK_ENVIRONMENT=$(printf '%s' "$SCOPE_OUT" | jq -r --arg d "$IDENTITY_DIMENSION" '.dimensions[$d] // ""' 2>/dev/null) || LINK_ENVIRONMENT=""
+      LINK_SCOPE=$(printf '%s' "$SCOPE_OUT" | jq -c '. // {}' 2>/dev/null) || LINK_SCOPE='{}'
+    fi
+    if [ -z "$LINK_ENVIRONMENT" ]; then
+      echo "ERROR: link ${LINK_ID} has no '${IDENTITY_DIMENSION}' dimension: link the service to that dimension, or to a scope that has it." >&2
+      echo "       The topic is granted to the app's identity per '${IDENTITY_DIMENSION}' (np-<application id>-<value>);" >&2
+      echo "       a link without it is not supported in this version (identity_dimension must match the scopes' IAM)." >&2
+      exit 1
+    fi
+
+    # Kubernetes service account name; nullplatform/scopes (IAM.MODE gke) derives
+    # the same name with the same rule, so keep both in step. The rule is
+    # injective (two environments never share a name), so nothing is rewritten:
+    #   1. environment = the value of the identity_dimension dimension
+    #      (default "environment"), ASCII lowercased;
+    #   2. it must then be a DNS-1123 label, ^[a-z0-9]([a-z0-9-]*[a-z0-9])?$,
+    #      or the link fails;
+    #   3. name = "np-<application id>-<environment>"; over 63 characters, the
+    #      link fails (never truncated).
+    _env=$(printf '%s' "$LINK_ENVIRONMENT" | LC_ALL=C tr '[:upper:]' '[:lower:]')
+    if [[ ! "$_env" =~ ^[a-z0-9]([a-z0-9-]*[a-z0-9])?$ ]]; then
+      echo "ERROR: environment '${LINK_ENVIRONMENT}' of link ${LINK_ID} is not a valid Kubernetes name once lowercased" >&2
+      echo "       (letters, digits and '-', starting and ending with a letter or digit)" >&2
+      exit 1
+    fi
+    _prefix="np-${APPLICATION_ID}-"
+    if [ $(( ${#_prefix} + ${#_env} )) -gt 63 ]; then
+      echo "ERROR: service account name '${_prefix}${_env}' of link ${LINK_ID} exceeds 63 characters" >&2
+      exit 1
+    fi
+    APP_K8S_SERVICE_ACCOUNT="${_prefix}${_env}"
+
+    # The namespace, as nullplatform/scopes resolves cluster.namespace
+    # (k8s/utils/resolve_k8s_namespace): a value without "{" is used as is; a
+    # pattern is rendered by the scopes' engine (scripts/render_k8s_namespace)
+    # with a 63-character budget, against a context shaped like the scope's:
+    # .application, .namespace and .account (id and slug, from the API), and
+    # .scope, the linked scope with .dimensions set to the link's dimensions (for
+    # a link to dimensions, only .scope.dimensions). A placeholder with no value
+    # here, e.g. {.scope.slug} on a link to dimensions, fails the link.
+    # Not mirrored: the scopes keep the namespace a scope already runs in when
+    # the pattern changes later, and check the namespace in the cluster.
+    if [[ "$APP_K8S_NAMESPACE_CONFIG" == *"{"* ]]; then
+      _np_read() { # <entity> <id>: prints the entity as JSON or fails the link
+        local out
+        if [[ ! "$2" =~ ^[0-9]+$ ]] || ! out=$(np "$1" read --id "$2" --format json 2>&1); then
+          echo "ERROR: could not read ${1} '${2}' to render app_k8s_namespace '${APP_K8S_NAMESPACE_CONFIG}': ${out:-invalid id}" >&2
+          return 1
+        fi
+        printf '%s' "$out"
+      }
+      _app=$(_np_read application "$APPLICATION_ID") || exit 1
+      _ns='{}'; _acc='{}'
+      if [[ "$APP_K8S_NAMESPACE_CONFIG" == *"{.namespace"* || "$APP_K8S_NAMESPACE_CONFIG" == *"{.account"* ]]; then
+        _ns=$(_np_read namespace "$(printf '%s' "$_app" | jq -r '.namespace_id // ""')") || exit 1
+      fi
+      if [[ "$APP_K8S_NAMESPACE_CONFIG" == *"{.account"* ]]; then
+        _acc=$(_np_read account "$(printf '%s' "$_ns" | jq -r '.account_id // ""')") || exit 1
+      fi
+      _render_context=$(jq -nc --argjson app "$_app" --argjson ns "$_ns" --argjson acc "$_acc" \
+        --argjson scope "$LINK_SCOPE" --argjson link_dims "$(echo "$CONTEXT" | jq -c '.link.dimensions // {}')" '
+        { application: {id: $app.id, slug: $app.slug},
+          namespace: {id: $ns.id, slug: $ns.slug},
+          account: {id: $acc.id, slug: $acc.slug},
+          scope: ($scope + {dimensions: (($scope.dimensions // {}) + $link_dims)}) }')
+      # shellcheck source=/dev/null
+      source "$SERVICE_PATH/scripts/render_k8s_namespace"
+      if ! APP_K8S_NAMESPACE=$(CONTEXT="$_render_context" np_name_render 63 "$APP_K8S_NAMESPACE_CONFIG"); then
+        echo "ERROR: could not render app_k8s_namespace '${APP_K8S_NAMESPACE_CONFIG}' for link ${LINK_ID} (see the message above)" >&2
+        exit 1
+      fi
+    else
+      APP_K8S_NAMESPACE="$APP_K8S_NAMESPACE_CONFIG"
+    fi
+    if [ "${#APP_K8S_NAMESPACE}" -gt 63 ] || [[ ! "$APP_K8S_NAMESPACE" =~ ^[a-z0-9]([a-z0-9-]*[a-z0-9])?$ ]] \
+       || [ "$APP_K8S_NAMESPACE" = "default" ] || [[ "$APP_K8S_NAMESPACE" == kube-* ]]; then
+      echo "ERROR: app_k8s_namespace '${APP_K8S_NAMESPACE_CONFIG}' gives '${APP_K8S_NAMESPACE}', not a valid Kubernetes namespace (DNS-1123 label, never default or kube-*)" >&2
+      exit 1
+    fi
+    echo "Link ${LINK_ID}: application ${APPLICATION_ID}, ${IDENTITY_DIMENSION} '${LINK_ENVIRONMENT}' -> ${APP_K8S_NAMESPACE}/${APP_K8S_SERVICE_ACCOUNT}"
+  fi
+
+  export LINK_ID APPLICATION_ID LINK_ACCESS LINK_DELIVERY LINK_PUSH_ENDPOINT LINK_ACK_DEADLINE LINK_RETENTION_DAYS
+  export LINK_FILTER LINK_ORDERING LINK_EXACTLY_ONCE LINK_DLQ_ATTEMPTS LINK_SUBSCRIPTION_NAME PUSH_SERVICE_ACCOUNT
+  export LINK_ENVIRONMENT APP_K8S_NAMESPACE APP_K8S_SERVICE_ACCOUNT
+fi

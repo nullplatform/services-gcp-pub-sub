@@ -1,0 +1,60 @@
+# GCP Pub/Sub Topic service: static configuration, not shown in the UI.
+#
+# Every key is optional and wins over the other two sources:
+#   1. this file
+#   2. the cloud-providers provider of the NRN (.project.id, .services.region,
+#      .services.tfstate.bucket)
+#   3. the worker environment ($SERVICES_GCP_PROJECT or $GOOGLE_CLOUD_PROJECT,
+#      $SERVICES_GCP_REGION, $SERVICES_TFSTATE_BUCKET)
+#
+# $VALUES is a file path in the scripts; read it with yaml_value, never jq.
+# Never put a secret here.
+
+# project_id: project the topics and the links' subscriptions live in.
+# location: region messages are stored in when a topic keeps them in the region.
+# tfstate_bucket: an EXISTING bucket; this service writes under pubsub-topic/<service_id>/.
+project_id: ""
+location: ""
+tfstate_bucket: ""
+
+# app_k8s_namespace, identity_dimension and push_service_account: this file,
+# then the worker environment ($PUBSUB_APP_K8S_NAMESPACE,
+# $PUBSUB_IDENTITY_DIMENSION, $PUBSUB_PUSH_SERVICE_ACCOUNT), then the default.
+#
+# Link only. app_k8s_namespace: the Kubernetes namespace the linked apps' scopes
+# run in, where the scopes (IAM.MODE gke) create np-<application id>-<environment>.
+# Set it to the scopes' cluster.namespace: a fixed name, or the same pattern,
+# e.g. "{.namespace.slug}" or "{.namespace.slug}-{.scope.dimensions.environment}",
+# rendered per link as the scopes render it. Empty means "nullplatform", the
+# Containers scope's default.
+app_k8s_namespace: ""
+
+# Link only. identity_dimension: the dimension whose value names the app's
+# identity, np-<application id>-<value>. It has to be the same dimension the
+# scopes' IAM (IAM.MODE gke) names the service account by. Empty means
+# "environment".
+identity_dimension: ""
+
+# Link only. push_service_account: email of a Google service account whose OIDC
+# token push subscriptions attach to every request, so the endpoint can verify
+# it came from Pub/Sub. The worker needs roles/iam.serviceAccountUser on it
+# (specs/requirements/gcp push_service_account). Empty: push requests carry no
+# token.
+push_service_account: ""
+
+# kms_key_name: this file, then $PUBSUB_KMS_KEY_NAME. A Cloud KMS key
+# (projects/<p>/locations/<l>/keyRings/<r>/cryptoKeys/<k>) that encrypts the
+# messages of every topic this service creates, and of the links' dead-letter
+# topics (CMEK). Pub/Sub's service agent needs roles/cloudkms.cryptoKeyEncrypterDecrypter
+# on it (specs/requirements/gcp kms_key_name). Use a key in the same location
+# as the topics' region (or global). It applies to topics created after it is
+# set: an existing topic keeps its key, since changing it would mean a new topic.
+# Imported topics are never changed. Empty: Google-managed encryption.
+kms_key_name: ""
+
+# importable_topics: this file, then $PUBSUB_IMPORTABLE_TOPICS. Full topic names
+# (projects/<p>/topics/<name>), separated by spaces or commas, that services may
+# import. When set, only these can be imported. When empty, any topic outside
+# project_id can be (the worker acts on it only where its owner granted it), and
+# none inside project_id. A topic named np-ps-* (another service's) never can.
+importable_topics: ""

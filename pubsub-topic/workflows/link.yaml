@@ -1,0 +1,98 @@
+# Gives the linked app's Kubernetes service account in the link's environment,
+# np-<application id>-<environment> (Workload Identity), the link's access:
+# publisher on the topic, a subscription of the link's own, or both. Then
+# writes who got what, and the subscription, to the link. No credential: the
+# app's Google client libraries use that identity.
+provider_categories:
+  - cloud-providers
+
+steps:
+  - name: build context
+    type: script
+    file: $SERVICE_PATH/scripts/build_context
+    output:
+      - name: OUTPUT_DIR
+        type: environment
+      - name: TOFU_MODULE_DIR
+        type: environment
+      - name: TOFU_INIT_VARIABLES
+        type: environment
+      - name: TOFU_VARIABLES
+        type: environment
+      - name: SERVICE_ID
+        type: environment
+      - name: MODE
+        type: environment
+      - name: TOPIC_NAME
+        type: environment
+      - name: EXISTING_TOPIC
+        type: environment
+      - name: PROJECT_ID
+        type: environment
+      - name: LOCATION
+        type: environment
+      - name: TFSTATE_BUCKET
+        type: environment
+      - name: TFSTATE_PREFIX
+        type: environment
+      - name: LABELS
+        type: environment
+      - name: KMS_KEY_NAME
+        type: environment
+      - name: LINK_ID
+        type: environment
+      - name: APPLICATION_ID
+        type: environment
+      - name: LINK_ACCESS
+        type: environment
+      - name: LINK_DELIVERY
+        type: environment
+      - name: LINK_PUSH_ENDPOINT
+        type: environment
+      - name: LINK_ACK_DEADLINE
+        type: environment
+      - name: LINK_RETENTION_DAYS
+        type: environment
+      - name: LINK_FILTER
+        type: environment
+      - name: LINK_ORDERING
+        type: environment
+      - name: LINK_EXACTLY_ONCE
+        type: environment
+      - name: LINK_DLQ_ATTEMPTS
+        type: environment
+      - name: LINK_SUBSCRIPTION_NAME
+        type: environment
+      - name: PUSH_SERVICE_ACCOUNT
+        type: environment
+      - name: LINK_ENVIRONMENT
+        type: environment
+      - name: APP_K8S_NAMESPACE
+        type: environment
+      - name: APP_K8S_SERVICE_ACCOUNT
+        type: environment
+
+  - name: build permissions context
+    type: script
+    file: $SERVICE_PATH/scripts/build_permissions_context
+    output:
+      - name: OUTPUT_DIR
+        type: environment
+      - name: TOFU_MODULE_DIR
+        type: environment
+      - name: TOFU_INIT_VARIABLES
+        type: environment
+      - name: TOFU_VARIABLES
+        type: environment
+      - name: NP_SKIP_TOFU
+        type: environment
+
+  - name: tofu
+    type: script
+    file: $SERVICE_PATH/scripts/do_tofu
+    configuration:
+      TOFU_ACTION: apply
+
+  - name: write link outputs
+    type: script
+    file: $SERVICE_PATH/scripts/write_link_outputs

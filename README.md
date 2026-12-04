@@ -1,38 +1,90 @@
-# my-service
+# GCP Pub/Sub Topic (nullplatform service)
 
-Template for new nullplatform `services-*` repositories: the CI every service repo needs and the minimal structure the agent runs. Everything specific to your service is yours to add.
+A Pub/Sub topic per service, and access to it per app through a link: publish to the topic, consume from a subscription of the link's own, or both.
 
-## Start here
+- **Service** (`create`, `update`, `delete`):
+  - `mode: create` (default): a topic this service owns, named once from the service slug and id, `np-ps-<slug>-<id>`, and then pinned. `message_retention_days` (0 to 31, 0 is off) keeps published messages, acknowledged or not, so a subscription can seek back to them. `restrict_to_region` (on by default) stores messages only in the platform's region (message storage policy).
+  - `mode: import`: references an existing topic, `projects/<project>/topics/<name>`, possibly in another project. The service only reads it: an update never changes it and a delete never touches it.
+  - The mode and an imported topic are fixed at creation; `build_context` refuses a change, from the UI or the API.
+  - The app gets the topic from the service: `PUBSUB_TOPIC` (`projects/<project>/topics/<name>`) and `PUBSUB_PROJECT_ID` (the project of the links' subscriptions).
+- **Link** `connect` (`link`, `link-update`, `unlink`): `access` is `publish` (default), `subscribe` or `publish-subscribe`.
+  - `publish` grants `roles/pubsub.publisher` on the topic.
+  - `subscribe` creates a subscription of the link's own in the service's project, `np-ps-<slug>-<service id>-<link id>`, and grants `roles/pubsub.subscriber` on that subscription only (never on the topic, so the app cannot attach subscriptions of its own). It goes out to the app as `PUBSUB_SUBSCRIPTION`. The subscription never expires and redeliveries back off from 10 s to 600 s.
+  - Subscription settings: `delivery` `pull` (default) or `push` (`push_endpoint`, an `https://` URL), `ack_deadline_seconds` (10 to 600, default 60), `message_retention_days` (1 to 7, default 7), `filter` (on attributes), `enable_message_ordering`, `enable_exactly_once_delivery` (pull only) and `dead_letter_max_attempts` (0 is off, or 5 to 100). `filter` and `enable_message_ordering` are set at creation only: changing them would recreate the subscription and drop its backlog.
+  - Dead letter: a topic and a subscription of the link's own, `<subscription>-dlq`. Pub/Sub's service agent gets publisher on that topic and subscriber on the link's subscription to move messages; the app gets subscriber on `<subscription>-dlq` to read them.
+  - The link exports nothing secret and creates no key. **Unlink** revokes the access and deletes the subscription and its dead letter, from the link's own state.
 
-1. Replace `my-service` everywhere with your service slug (directory, `Dockerfile`, `mise.toml`, specs, `.github/workflows/*`):
-   ```bash
-   git mv my-service <slug>
-   grep -rl my-service . --exclude-dir=.git | xargs perl -pi -e 's/my-service/<slug>/g'
-   ```
-   Then set the display name (`"name": "My Service"`) in `<slug>/specs/service-spec.json.tpl`, and its `selectors`
-   (`category`, `sub_category`, `provider`) there and in `<slug>/specs/links/*.json.tpl` — the template's `Other` / `Other` / `AWS`
-   is what the nullplatform catalog and the docs [Sample services](https://docs.nullplatform.com/docs/services/sample-services) page show.
-   Keep the repository named `services-<slug>`: the docs catalog finds sample repositories by that prefix once they
-   have a release. A one-line GitHub description is welcome (`gh repo edit nullplatform/<repo> --description "..."`).
-   The release refuses to run while any template placeholder is left.
-2. Add the **Public ECR** service to the application in nullplatform. It creates the ECR Public repository and the publisher role; then set the secret and variable in [Publishing](#publishing).
-3. Write your steps in `<slug>/scripts/` and wire them in `<slug>/workflows/*.yaml`; define attributes in `<slug>/specs/`.
-4. Merge to `main` with a `feat:` or `fix:` commit: release-please opens the release PR, and merging it publishes the image.
+## Identity model
+The worker runs as the agent's Kubernetes service account through Workload Identity, with no keys.
 
-## Layout
+Linked apps get access as their own identity, one per application and environment, so only the linked app reaches the topic or its subscription. This **requires the scopes to run with `IAM.ENABLED: true` and `IAM.MODE: gke`** ([nullplatform/scopes](https://github.com/nullplatform/scopes), Kubernetes scope): the scopes of an app in an environment then run as the Kubernetes service account `np-<application id>-<environment>`, in the app's namespace. The link grants to `principal://iam.googleapis.com/projects/<project number>/locations/global/workloadIdentityPools/<project id>.svc.id.goog/subject/ns/<namespace>/sa/np-<application id>-<environment>`.
 
-```
-my-service/
-  entrypoint/   entrypoint (agent calls it), service and link (route an action to its workflow)
-  workflows/    one YAML per action: create, update, delete, link, link-update, unlink
-  scripts/      the steps the workflows run (example is a placeholder)
-  specs/        service-spec.json.tpl and links/connect.json.tpl
-  values.yaml   static configuration for the workflows
-Dockerfile      worker image on the shared worker-bridge base
-mise.toml       run it on your machine as a package (`np package run`)
-```
+- **Environment:** the value of the identity dimension, `environment` unless `identity_dimension` says otherwise, from the link's dimensions or, for a link to a scope, from that scope's. A link without it fails. `identity_dimension` **has to be the same dimension the scopes' IAM (`IAM.MODE: gke`) names the service account by**.
+- **Name:** `<environment>` is the dimension value in lowercase, which must be a DNS-1123 label; `np-<application id>-<environment>` must fit in 63 characters. Nothing is rewritten or truncated.
+- **Namespace:** `app_k8s_namespace` (`values.yaml` or `PUBSUB_APP_K8S_NAMESPACE`), set to the scopes' `cluster.namespace`; `nullplatform` by default. A pattern such as `{.namespace.slug}` or `{.namespace.slug}-{.scope.dimensions.environment}` is rendered per link with the scopes' own engine (`scripts/render_k8s_namespace`, ported from nullplatform/scopes `k8s/naming/resolve_names`).
+- **Every scope of the app in that environment** gets access, including scopes created after the link. The binding works before the service account exists and takes effect when the scopes run with it.
+- The cluster's Workload Identity pool must be the service's project (`<project id>.svc.id.goog`). Every GKE cluster with Workload Identity in that project shares it, so a pod with the same namespace and service account name in another cluster of the project gets the same access. Only the nullplatform agent (and cluster admins) should be able to create service accounts in the apps' namespace.
 
-A custom action slug `foo` runs `workflows/foo.yaml`.
+## Imported topics
+Which topics can be imported (`scripts/import_policy`, checked when the service is created and again on every link):
+
+- never a topic named `np-ps-*`: it belongs to another service of this platform, so link to that service instead;
+- a topic in the service's own project only when `importable_topics` lists it, since the worker can manage every topic there;
+- any topic in another project otherwise.
+
+`importable_topics` (`values.yaml` or `PUBSUB_IMPORTABLE_TOPICS`, full names separated by spaces or commas) restricts imports to that list, in any project.
+
+The worker acts on a topic another team owns, so the topic's owner grants the worker's identity (`specs/requirements/gcp` output `worker_principal`):
+
+- `roles/pubsub.subscriber` on the topic, for `subscribe` links (`pubsub.topics.attachSubscription`: the link's subscription lives in the service's project and hangs from that topic);
+- `roles/pubsub.admin` on the topic, for `publish` links, so the link can grant publisher on it. That role can also change or delete the topic; an owner who does not want that can grant `roles/pubsub.publisher` to the app's identity directly and link with `subscribe` only.
+
+Before acting, the link asks Pub/Sub which of those permissions the worker holds (`topics.testIamPermissions`) and fails with what to ask for. `specs/requirements/gcp` grants both through `imported_topics` when it runs with credentials that can set IAM on those topics.
+
+## Encryption (CMEK)
+`kms_key_name` (`values.yaml` or `PUBSUB_KMS_KEY_NAME`), a Cloud KMS key `projects/<p>/locations/<l>/keyRings/<r>/cryptoKeys/<k>`, encrypts every topic this service creates and the links' dead-letter topics. It is platform configuration only: a value in the service's parameters is ignored. Pub/Sub's service agent needs `roles/cloudkms.cryptoKeyEncrypterDecrypter` on the key (`specs/requirements/gcp` `kms_key_name`). Use a key in the topics' region, or global. It applies to topics created after it is set; an existing topic keeps its key. Imported topics are never changed. Empty: Google-managed encryption.
+
+## Install
+- `specs/requirements/gcp` (google provider `>= 5.40, < 7.0`, usable as a module from your infrastructure code), for the agent's Kubernetes service account (Workload Identity):
+  - a custom role on the project to manage topics and subscriptions and their IAM policy, attach subscriptions and read the project number. Its ID is `role_id` (default `nullplatformPubsubManager`); custom role IDs are unique per project and stay reserved for weeks after deletion, so set a prefixed one when several installs share a project;
+  - `roles/iam.serviceAccountUser` on `push_service_account`, when set;
+  - encrypt and decrypt on `kms_key_name` for Pub/Sub's service agent, when set;
+  - the roles on `imported_topics`;
+  - object access on the tfstate bucket only under `pubsub-topic/`, unless another install already grants it (`grant_tfstate_access = false`).
+- Link settings: `app_k8s_namespace`, `identity_dimension` and `push_service_account` resolve from `values.yaml`, then the worker environment (`PUBSUB_APP_K8S_NAMESPACE`, `PUBSUB_IDENTITY_DIMENSION`, `PUBSUB_PUSH_SERVICE_ACCOUNT`), then the defaults (`nullplatform`, `environment`, none). `push_service_account` is the Google service account whose OIDC token push subscriptions attach to every request, so the endpoint can verify it comes from Pub/Sub; without it, push requests carry no token. To set them only in your IaC, pass them in the [`nullplatform/agent`](https://github.com/nullplatform/tofu-modules/tree/main/nullplatform/agent) module's `extra_envs`, and mount the agent's secret into this package's worker (the module hands its environment only to the `containers` worker):
+
+  ```hcl
+  extra_envs = {
+    PUBSUB_APP_K8S_NAMESPACE  = "{.namespace.slug}-{.scope.dimensions.environment}" # the scopes' cluster.namespace
+    PUBSUB_IDENTITY_DIMENSION = "environment"                                       # the scopes' IAM dimension
+  }
+
+  worker = {
+    patches = [{
+      target = { package = "gcp-pubsub-topic" }
+      merge = {
+        spec = {
+          containers = [{
+            name    = "worker"
+            envFrom = [{ secretRef = { name = "<agent-secret>" } }]
+          }]
+        }
+      }
+    }]
+  }
+  ```
+- Worker image: `Dockerfile` (`NP_PACKAGE_NAME=gcp-pubsub-topic`), with `tofu`.
+- Published as the package `np-gcp-pubsub-topic` (specification "GCP Pub/Sub Topic") by `pubsub-topic/publish` on every release; install it with tofu-modules `nullplatform/service_package_installation`.
+
+## Placement
+`project_id`, `location` and `tfstate_bucket` resolve from `values.yaml`, then the cloud-providers provider (`.project.id`, `.services.region`, `.services.tfstate.bucket`), then the worker environment (`SERVICES_GCP_PROJECT`/`GOOGLE_CLOUD_PROJECT`, `SERVICES_GCP_REGION`, `SERVICES_TFSTATE_BUCKET`). State lives under `pubsub-topic/<service_id>/`: the topic's in `deployment`, each link's in `links/<link_id>`.
+
+## Tests
+
+| Command | Covers |
+|---|---|
+| `bats pubsub-topic/tests` | `build_context`: names, import, validations, link settings, identity, CMEK |
+| `tofu -chdir=pubsub-topic/<module> test` | `deployment` and `permissions` with a mocked google provider, plan only: what a service and each kind of link create and grant |
 
 ## Run locally as a package
 
@@ -43,7 +95,7 @@ no publish. The two tasks in `mise.toml` are the whole contract with the CLI:
 
 | Command | Runs | Does |
 |---|---|---|
-| `np package build --image` | `mise run build:image` | Builds `my-service-worker:dev` |
+| `np package build --image` | `mise run build:image` | Builds `gcp-pubsub-worker:dev` |
 | `np package run` | `mise run run` | Builds the image, then starts the local agent |
 
 Prerequisites: **Docker** with host networking (Linux as is; on Docker Desktop
@@ -58,11 +110,10 @@ np package run --help                                                   # must l
 
 ```bash
 export NP_API_KEY=...
-eval "$(aws configure export-credentials --format env)"   # cloud credentials as variables
 np package run --log-level DEBUG                          # Ctrl+C to stop
 ```
 
-The agent is tagged `package:my-service` and `local:<your user>`. It receives an
+The agent is tagged `package:gcp-pubsub-topic` and `local:<your user>`. It receives an
 action only when the service's notification channel selects those tags, so
 point a channel at `local:<your user>` to route work to your machine.
 
@@ -80,7 +131,7 @@ pass `--no-forward-env` to forward nothing.
 |---|---|---|
 | `NP_API_KEY` | required | The key the agent registers with (`--api-key` also sets it) |
 | `NP_LOG_LEVEL` | `INFO` | Agent log level (`--log-level` also sets it) |
-| `NP_PACKAGE_SLUG` | `my-service` | The slug in the `package:<slug>` tag, when published under another slug |
+| `NP_PACKAGE_SLUG` | `gcp-pubsub-topic` | The slug in the `package:<slug>` tag, when published under another slug |
 | `NP_LOCAL_USER` | `$USER` | The value of the `local:<user>` tag |
 | `NP_AGENT_IMAGE` | `controlplane-agent:latest` | The agent image; needs worker rules (0.11.1+) |
 
@@ -94,6 +145,8 @@ it: the release publishes the image and registers the artifact.
 | branch-validation | PR | branch named `feat/…`, `fix/…`, `chore/…` |
 | conventional-commit | PR | commit messages (release-please reads them) |
 | shellcheck | PR | every bash script |
+| bats | PR | `pubsub-topic/tests` |
+| terraform | PR | `tofu fmt`, `validate` and `test` on `deployment`, `permissions` and `specs/requirements/gcp` |
 | trivy | PR | IaC misconfiguration and image scan, to the Security tab |
 | beta | PR (opened, push, reopened) | publish-test-image-oci: pushes `beta/<image>:test-<branch>-<short sha>` and registers it as a nullplatform artifact |
 | release | push to `main` | release-please → build and push `vX.Y.Z` and `latest` to ECR Public → nullplatform artifact → GitHub release |
@@ -112,11 +165,13 @@ Beta images live in a separate repository that the beta role can write and the p
 
 ## Publishing
 
-After adding the **Public ECR** service to the application, set in this repository:
+Set in this repository:
 
 | Name | Kind | Value |
 |---|---|---|
-| `AWS_ROLE_ARN_ECR_PUSH` | secret | the publisher role ARN the Public ECR service returns |
+| `AWS_ROLE_ARN_ECR_PUSH` | secret | the publisher role ARN for `agent-plugins/services/gcp-pubsub`, created by the agent-plugins registration |
 | `NP_ARTIFACT_NRN` | variable | the NRN of the organization that owns the artifacts |
+| `PACKAGE_STATE_AWS_ACCOUNT_ID`, `PACKAGE_TFSTATE_BUCKET`, `PACKAGE_TFSTATE_REGION` | organization secrets | where the publish stack keeps its state; the state role is `github-actions-<repository>-package-state` in that account, by convention |
 
-`ARTIFACT_NP_API_KEY` comes from the organization. The release checks all three before building and fails with a clear error if one is missing. Beta images assume the role in the organization secret `AWS_BETA_ROLE_ARN` (no role is written in the workflow) and push to the image's `beta/` repository in ECR Public, which the dispatcher creates together with the production one. In this template repository neither workflow runs.
+`ARTIFACT_NP_API_KEY` comes from the organization. Each release publishes the
+package `np-gcp-pubsub-topic` from `pubsub-topic/publish`.

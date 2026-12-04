@@ -1,0 +1,138 @@
+#!/bin/bash
+set -euo pipefail
+
+# ---------------------------------------------------------------------------
+# build_permissions_context: switches the link workflows from the topic module
+# to the permissions module (publisher on the topic, or a subscription of the
+# link's own, for the linked app's Kubernetes service account in the link's
+# environment), with a state key of its own so a link never touches the
+# topic's state.
+# ---------------------------------------------------------------------------
+
+ACTION_TYPE=$(echo "$CONTEXT" | jq -r '.type // ""')
+
+TFSTATE_PREFIX="pubsub-topic/${SERVICE_ID}/links/${LINK_ID}"
+OUTPUT_DIR="/tmp/np-link-${LINK_ID}"
+TOFU_MODULE_DIR="$SERVICE_PATH/permissions"
+
+# The topic comes from THIS service's own deployment state, never from the
+# service attributes: those can be written through the API, and a forged name
+# would grant access to someone else's topic.
+# A state that cannot be read stops the action, on create and on delete alike.
+STATE_DIR=$(mktemp -d)
+cp -r "$SERVICE_PATH/deployment"/* "$STATE_DIR/"
+cat > "$STATE_DIR/backend.hcl" <<EOT
+bucket = "${TFSTATE_BUCKET}"
+prefix = "pubsub-topic/${SERVICE_ID}/deployment"
+EOT
+if ! (cd "$STATE_DIR" && tofu init -input=false -backend-config=backend.hcl >/dev/null); then
+  rm -rf "$STATE_DIR"
+  echo "ERROR: could not read the topic's state (gs://${TFSTATE_BUCKET}/pubsub-topic/${SERVICE_ID}/deployment)" >&2
+  exit 1
+fi
+# Only a successful read with no topic_id means "no topic"; any failure stops.
+if ! STATE_OUT=$(cd "$STATE_DIR" && tofu output -json 2>&1); then
+  rm -rf "$STATE_DIR"
+  echo "ERROR: could not read the topic's state outputs: ${STATE_OUT}" >&2
+  exit 1
+fi
+rm -rf "$STATE_DIR"
+STATE_TOPIC=$(printf '%s' "$STATE_OUT" | jq -r '.topic_id.value // ""')
+STATE_MODE=$(printf '%s' "$STATE_OUT" | jq -r '.mode.value // "create"')
+
+if [ -z "$STATE_TOPIC" ]; then
+  if [ "$ACTION_TYPE" = "delete" ]; then
+    echo "The service has no topic in its state: nothing was granted, nothing to revoke."
+    NP_SKIP_TOFU=true
+    export NP_SKIP_TOFU TOFU_MODULE_DIR OUTPUT_DIR
+    exit 0
+  fi
+  echo "ERROR: the service has no topic in its state yet; create the service before linking it" >&2
+  exit 1
+fi
+if [[ ! "$STATE_TOPIC" =~ ^projects/[a-z][a-z0-9-]{4,28}[a-z0-9]/topics/[A-Za-z][A-Za-z0-9._~+%-]{2,254}$ ]]; then
+  echo "ERROR: refusing to act on '${STATE_TOPIC}'" >&2
+  exit 1
+fi
+# A created topic carries this service's name and lives in its project.
+_sid=$(printf '%s' "$SERVICE_ID" | tr '[:upper:]' '[:lower:]' | tr -cd 'a-z0-9' | cut -c1-8)
+if [ "$STATE_MODE" = "create" ] && { [[ "$STATE_TOPIC" != "projects/${PROJECT_ID}/topics/np-ps-"* ]] || [[ "$STATE_TOPIC" != *"-${_sid}" ]]; }; then
+  echo "ERROR: refusing to act on '${STATE_TOPIC}': not the topic this service created" >&2
+  exit 1
+fi
+
+# Imported topic: the same import policy as the service's creation, on the
+# topic from the state, before any grant. An unlink still revokes.
+if [ "$STATE_MODE" = "import" ] && [ "$ACTION_TYPE" != "delete" ]; then
+  # shellcheck source=/dev/null
+  source "$SERVICE_PATH/scripts/import_policy"
+  if ! import_allowed "$STATE_TOPIC" "$PROJECT_ID" "$VALUES"; then
+    echo "ERROR: refusing to grant on the imported topic (see the message above)" >&2
+    exit 1
+  fi
+fi
+
+# Imported topic: the worker acts on a topic another team owns. Check first
+# that its owner gave what this link needs, and say what is missing.
+if [ "$STATE_MODE" = "import" ] && [ "$ACTION_TYPE" != "delete" ]; then
+  _needed=()
+  [[ "$LINK_ACCESS" == publish* ]] && _needed+=("pubsub.topics.setIamPolicy")
+  [[ "$LINK_ACCESS" == *subscribe ]] && _needed+=("pubsub.topics.attachSubscription")
+  # shellcheck source=/dev/null
+  source "$SERVICE_PATH/scripts/check_topic_access"
+  _rc=0
+  _missing=$(topic_missing_permissions "$STATE_TOPIC" "${_needed[@]}") || _rc=$?
+  if [ "$_rc" -eq 2 ]; then
+    echo "WARNING: could not check the worker's permissions on ${STATE_TOPIC}; going on, tofu fails if they are missing." >&2
+  elif [ -n "$_missing" ]; then
+    echo "ERROR: the worker lacks $(echo "$_missing" | paste -sd, - | sed 's/,/, /g') on the imported topic ${STATE_TOPIC}." >&2
+    echo "       Ask the topic's owner to grant the worker's identity (specs/requirements/gcp output worker_principal):" >&2
+    [[ "$_missing" == *attachSubscription* ]] && echo "         - roles/pubsub.subscriber on the topic, for subscribe links" >&2
+    [[ "$_missing" == *setIamPolicy* ]] && echo "         - roles/pubsub.admin on the topic, for publish links (or grant roles/pubsub.publisher to the app's identity themselves and link with subscribe only)" >&2
+    exit 1
+  fi
+fi
+
+# Who gets the access: np-<application id>-<environment> in the app's
+# namespace, derived by build_context. An unlink needs no identity: destroy
+# revokes what the link's state holds, even after the scopes are gone.
+if [ "$ACTION_TYPE" = "delete" ]; then
+  WORKLOAD_IDENTITIES='[]'
+  echo "Link ${LINK_ID}: revoking its access on ${STATE_TOPIC} and deleting its subscription, if any"
+else
+  WORKLOAD_IDENTITIES=$(jq -nc --arg ns "$APP_K8S_NAMESPACE" --arg sa "$APP_K8S_SERVICE_ACCOUNT" \
+    '[{namespace: $ns, service_account: $sa}]')
+  echo "Link ${LINK_ID}: ${LINK_ACCESS} on ${STATE_TOPIC} for ${APP_K8S_NAMESPACE}/${APP_K8S_SERVICE_ACCOUNT} (environment '${LINK_ENVIRONMENT}')"
+  [[ "$LINK_ACCESS" == *subscribe ]] && echo "  subscription projects/${PROJECT_ID}/subscriptions/${LINK_SUBSCRIPTION_NAME} (${LINK_DELIVERY}${LINK_FILTER:+, filter: ${LINK_FILTER}})"
+  echo "WARNING: access works only if the app's scopes run with IAM.ENABLED=true and IAM.MODE=gke (nullplatform/scopes), so their pods use ${APP_K8S_SERVICE_ACCOUNT}. Otherwise the link succeeds and the app gets 403 on Pub/Sub. The access applies from the scopes' next deploy." >&2
+fi
+
+mkdir -p "$OUTPUT_DIR"
+cat > "${OUTPUT_DIR}/backend.hcl" <<EOT
+bucket = "${TFSTATE_BUCKET}"
+prefix = "${TFSTATE_PREFIX}"
+EOT
+TOFU_INIT_VARIABLES=""
+
+TOFU_VARIABLES=$(jq -nc \
+  --arg project_id "$PROJECT_ID" --arg topic_id "$STATE_TOPIC" --arg access "$LINK_ACCESS" \
+  --argjson identities "$WORKLOAD_IDENTITIES" \
+  --arg subscription_name "$LINK_SUBSCRIPTION_NAME" --arg delivery "$LINK_DELIVERY" \
+  --arg push_endpoint "$LINK_PUSH_ENDPOINT" --arg push_service_account "${PUSH_SERVICE_ACCOUNT:-}" \
+  --argjson ack_deadline_seconds "$LINK_ACK_DEADLINE" --argjson message_retention_days "$LINK_RETENTION_DAYS" \
+  --arg filter "$LINK_FILTER" --argjson enable_message_ordering "$LINK_ORDERING" \
+  --argjson enable_exactly_once_delivery "$LINK_EXACTLY_ONCE" --argjson dead_letter_max_attempts "$LINK_DLQ_ATTEMPTS" \
+  --arg kms_key_name "${KMS_KEY_NAME:-}" \
+  --argjson labels "$LABELS" \
+  '{project_id: $project_id, topic_id: $topic_id, access: $access,
+    workload_identities: [$identities[] | {namespace, service_account}],
+    subscription_name: $subscription_name, delivery: $delivery,
+    push_endpoint: (if $delivery == "push" then $push_endpoint else "" end),
+    push_service_account: $push_service_account,
+    ack_deadline_seconds: $ack_deadline_seconds, message_retention_days: $message_retention_days,
+    filter: $filter, enable_message_ordering: $enable_message_ordering,
+    enable_exactly_once_delivery: $enable_exactly_once_delivery,
+    dead_letter_max_attempts: $dead_letter_max_attempts, kms_key_name: $kms_key_name, labels: $labels}')
+
+NP_SKIP_TOFU=false
+export OUTPUT_DIR TOFU_MODULE_DIR TOFU_INIT_VARIABLES TOFU_VARIABLES NP_SKIP_TOFU

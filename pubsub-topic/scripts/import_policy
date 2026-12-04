@@ -1,0 +1,46 @@
+#!/bin/bash
+# shellcheck disable=SC2329
+# ---------------------------------------------------------------------------
+# import_policy: which existing topics a service may import. Sourced by
+# build_context (import) and build_permissions_context (every link to an
+# imported topic), since the stored topic could have been written through the
+# API.
+#
+# - never a topic named np-ps-*: those belong to services of this platform,
+#   and importing one would hand its access to another team;
+# - a topic in the service's own project only when importable_topics lists it:
+#   the worker can manage every topic of that project, so the platform decides;
+# - a topic in another project otherwise: the worker can act on it only where
+#   that topic's owner granted it (see the README, Imported topics).
+#
+# importable_topics: values.yaml or $PUBSUB_IMPORTABLE_TOPICS, full topic
+# names separated by spaces or commas. When set, it is the only list allowed,
+# in any project.
+#
+# Usage (source it): import_allowed <topic_id> <service project> <values file>
+# Prints the reason and returns 1 when the topic is not allowed.
+# ---------------------------------------------------------------------------
+
+import_allowed() {
+  local topic="$1" project="$2" values="$3" list raw name
+  name="${topic##*/}"
+  if [[ "$name" == np-ps-* ]]; then
+    echo "topic '${topic}' belongs to a nullplatform Pub/Sub service; link to that service instead of importing it" >&2
+    return 1
+  fi
+  raw=$(grep '^importable_topics:' "$values" 2>/dev/null | head -1 | sed 's/^importable_topics:[[:space:]]*//; s/^"//; s/"[[:space:]]*\(#.*\)\{0,1\}$//; s/^'"'"'//; s/'"'"'$//') || raw=""
+  [ -z "$raw" ] && raw="${PUBSUB_IMPORTABLE_TOPICS:-}"
+  list=$(printf '%s' "$raw" | tr ',' ' ' | tr -s ' ' '\n' | sed '/^$/d')
+  if [ -n "$list" ]; then
+    if ! printf '%s\n' "$list" | grep -qxF "$topic"; then
+      echo "topic '${topic}' is not in importable_topics" >&2
+      return 1
+    fi
+    return 0
+  fi
+  if [[ "$topic" == "projects/${project}/topics/"* ]]; then
+    echo "topic '${topic}' is in the platform's project: only topics listed in importable_topics can be imported from it" >&2
+    return 1
+  fi
+  return 0
+}

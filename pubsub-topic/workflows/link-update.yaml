@@ -1,0 +1,6 @@
+# Reapplies the link: a new access, delivery, ack deadline, retention or dead
+# letter setting updates it in place. The filter and ordered delivery are fixed
+# at creation (build_context keeps the stored values), so an update never
+# recreates the subscription and drops its backlog.
+include:
+  - "$SERVICE_PATH/workflows/link.yaml"
