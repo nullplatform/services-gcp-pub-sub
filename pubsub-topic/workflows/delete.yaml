@@ -1,0 +1,52 @@
+# Deletes a created topic; an imported topic is never touched (its state holds
+# only a read). The tfstate objects stay behind.
+#
+# Links: the platform requires removing a service's links (archived ones too)
+# before deleting it, so each unlink has already deleted its subscription and
+# revoked its access. Pub/Sub keeps the subscriptions of a deleted topic, detached
+# (_deleted-topic_), so delete the links first.
+#
+# No credential step: the worker runs as the agent's Kubernetes service account,
+# which Workload Identity maps to the GCP roles the install grants it.
+provider_categories:
+  - cloud-providers
+
+steps:
+  - name: build context
+    type: script
+    file: $SERVICE_PATH/scripts/build_context
+    output:
+      - name: OUTPUT_DIR
+        type: environment
+      - name: TOFU_MODULE_DIR
+        type: environment
+      - name: TOFU_INIT_VARIABLES
+        type: environment
+      - name: TOFU_VARIABLES
+        type: environment
+      - name: SERVICE_ID
+        type: environment
+      - name: MODE
+        type: environment
+      - name: TOPIC_NAME
+        type: environment
+      - name: EXISTING_TOPIC
+        type: environment
+      - name: PROJECT_ID
+        type: environment
+      - name: LOCATION
+        type: environment
+      - name: TFSTATE_BUCKET
+        type: environment
+      - name: TFSTATE_PREFIX
+        type: environment
+      - name: LABELS
+        type: environment
+      - name: KMS_KEY_NAME
+        type: environment
+
+  - name: tofu
+    type: script
+    file: $SERVICE_PATH/scripts/do_tofu
+    configuration:
+      TOFU_ACTION: destroy

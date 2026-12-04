@@ -1,0 +1,41 @@
+#!/bin/bash
+# shellcheck disable=SC2329
+# ---------------------------------------------------------------------------
+# check_topic_access: asks Pub/Sub which of the given permissions the worker
+# holds on a topic (topics.testIamPermissions), so a link to an imported topic
+# fails with what to ask the topic's owner instead of a bare 403 from tofu.
+#
+# Usage (source it): topic_missing_permissions <topic_id> <permission>...
+# Prints the missing permissions, one per line; nothing when all are held.
+# Returns 2 when it cannot ask (no token, network): the caller decides.
+# ---------------------------------------------------------------------------
+
+# The worker runs as a Kubernetes service account through Workload Identity:
+# the GKE metadata server hands out its access token. gcloud is the fallback
+# for a local run.
+_pubsub_access_token() {
+  local token
+  token=$(curl -fsS -m 5 -H 'Metadata-Flavor: Google' \
+    'http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/token' 2>/dev/null \
+    | jq -r '.access_token // empty' 2>/dev/null) || token=""
+  if [ -z "$token" ] && command -v gcloud >/dev/null 2>&1; then
+    token=$(gcloud auth print-access-token 2>/dev/null) || token=""
+  fi
+  printf '%s' "$token"
+}
+
+topic_missing_permissions() {
+  local topic="$1"; shift
+  local token body out
+  token=$(_pubsub_access_token)
+  [ -z "$token" ] && return 2
+  body=$(printf '%s\n' "$@" | jq -Rnc '{permissions: [inputs]}')
+  if ! out=$(curl -fsS -m 15 -X POST \
+      -H "Authorization: Bearer ${token}" -H 'Content-Type: application/json' \
+      "https://pubsub.googleapis.com/v1/${topic}:testIamPermissions" -d "$body" 2>&1); then
+    echo "$out" >&2
+    return 2
+  fi
+  printf '%s' "$out" | jq -r --argjson want "$(printf '%s\n' "$@" | jq -Rnc '[inputs]')" \
+    '(.permissions // []) as $have | $want - $have | .[]'
+}
