@@ -15,7 +15,7 @@ A Pub/Sub topic per service, and access to it per app through a link: publish to
   - The link exports nothing secret and creates no key. **Unlink** revokes the access and deletes the subscription and its dead letter, from the link's own state.
 
 ## Identity model
-The worker runs as the agent's Kubernetes service account through Workload Identity, with no keys.
+The worker runs as a Kubernetes service account through Workload Identity, with no keys: the agent's by default, or one of its own (see [Worker service account](#worker-service-account)).
 
 Linked apps get access as their own identity, one per application and environment, so only the linked app reaches the topic or its subscription. This **requires the scopes to run with `IAM.ENABLED: true` and `IAM.MODE: gke`** ([nullplatform/scopes](https://github.com/nullplatform/scopes), Kubernetes scope): the scopes of an app in an environment then run as the Kubernetes service account `np-<application id>-<environment>`, in the app's namespace. The link grants to `principal://iam.googleapis.com/projects/<project number>/locations/global/workloadIdentityPools/<project id>.svc.id.goog/subject/ns/<namespace>/sa/np-<application id>-<environment>`.
 
@@ -24,6 +24,30 @@ Linked apps get access as their own identity, one per application and environmen
 - **Namespace:** `app_k8s_namespace` (`values.yaml` or `PUBSUB_APP_K8S_NAMESPACE`), set to the scopes' `cluster.namespace`; `nullplatform` by default. A pattern such as `{.namespace.slug}` or `{.namespace.slug}-{.scope.dimensions.environment}` is rendered per link with the scopes' own engine (`scripts/render_k8s_namespace`, ported from nullplatform/scopes `k8s/naming/resolve_names`).
 - **Every scope of the app in that environment** gets access, including scopes created after the link. The binding works before the service account exists and takes effect when the scopes run with it.
 - The cluster's Workload Identity pool must be the service's project (`<project id>.svc.id.goog`). Every GKE cluster with Workload Identity in that project shares it, so a pod with the same namespace and service account name in another cluster of the project gets the same access. Only the nullplatform agent (and cluster admins) should be able to create service accounts in the apps' namespace.
+
+### Worker service account
+By default `specs/requirements/gcp` grants the worker's roles to the agent's Kubernetes service account, which every worker of the agent runs as: any of them can then manage topics and set IAM on them. To keep those roles to this worker only, run it as a Kubernetes service account of its own. It needs no Kubernetes permissions: the worker calls only the Google Cloud and nullplatform APIs.
+
+1. In the [`nullplatform/agent`](https://github.com/nullplatform/tofu-modules/tree/main/nullplatform/agent) module (chart `nullplatform-agent` >= 5.0.0), add the package to `worker_service_accounts` and leave it out of `worker_orchestrated_packages`. The chart creates the service account in the worker namespace and runs the package's workers with it. Empty `rules` gives it the nullplatform/scopes rules, so give it a single rule that reads a ConfigMap that does not exist:
+
+   ```hcl
+   worker_service_accounts = [{
+     name     = "np-worker-pubsub"
+     packages = ["np-gcp-pubsub-topic"]
+     scope    = "namespace"
+     rules = [{
+       apiGroups     = [""]
+       resources     = ["configmaps"]
+       verbs         = ["get"]
+       resourceNames = ["np-worker-pubsub"]
+     }]
+   }]
+   ```
+
+   Keep the patch that mounts the agent's secret into the worker (see [Install](#install)): the service account does not carry the worker's environment.
+2. Grant the roles to that service account: `agent_service_account = "np-worker-pubsub"` (and `agent_namespace`, the worker namespace, if it is not `nullplatform-tools`) in `specs/requirements/gcp`. The output `worker_principal` is its Workload Identity principal.
+
+A worker already running keeps the service account it started with until the agent replaces it, so delete its pod after the change. The roles move in one apply: the grants to the previous principal are removed and the new ones created.
 
 ## Imported topics
 Which topics can be imported (`scripts/import_policy`, checked when the service is created and again on every link):
@@ -45,7 +69,7 @@ Before acting, the link asks Pub/Sub which of those permissions the worker holds
 `kms_key_name` (`values.yaml` or `PUBSUB_KMS_KEY_NAME`), a Cloud KMS key `projects/<p>/locations/<l>/keyRings/<r>/cryptoKeys/<k>`, encrypts every topic this service creates and the links' dead-letter topics. It is platform configuration only: a value in the service's parameters is ignored. Pub/Sub's service agent needs `roles/cloudkms.cryptoKeyEncrypterDecrypter` on the key (`specs/requirements/gcp` `kms_key_name`). Use a key in the topics' region, or global. It applies to topics created after it is set; an existing topic keeps its key. Imported topics are never changed. Empty: Google-managed encryption.
 
 ## Install
-- `specs/requirements/gcp` (google provider `>= 5.40, < 7.0`, usable as a module from your infrastructure code), for the agent's Kubernetes service account (Workload Identity):
+- `specs/requirements/gcp` (google provider `>= 5.40, < 7.0`, usable as a module from your infrastructure code), for the worker's Kubernetes service account (Workload Identity; the agent's unless `agent_service_account` names one of the worker's own, see [Worker service account](#worker-service-account)):
   - a custom role on the project to manage topics and subscriptions and their IAM policy, attach subscriptions and read the project number. Its ID is `role_id` (default `nullplatformPubsubManager`); custom role IDs are unique per project and stay reserved for weeks after deletion, so set a prefixed one when several installs share a project;
   - `roles/iam.serviceAccountUser` on `push_service_account`, when set;
   - encrypt and decrypt on `kms_key_name` for Pub/Sub's service agent, when set;
@@ -61,7 +85,7 @@ Before acting, the link asks Pub/Sub which of those permissions the worker holds
 
   worker = {
     patches = [{
-      target = { package = "gcp-pubsub-topic" }
+      target = { package = "np-gcp-pubsub-topic" }
       merge = {
         spec = {
           containers = [{
