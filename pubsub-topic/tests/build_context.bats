@@ -74,6 +74,16 @@ link_context() { # <parameters> [stored link attributes]
   [ "$(echo "$output" | jq -r .topic_name)" = "" ]
 }
 
+@test "service: create imports when the platform already stored the specification's defaults" {
+  # The platform holds the defaults in .service.attributes before the create
+  # action runs; the action's parameters carry what was asked for.
+  service_context '{"mode":"import","existing_topic":"projects/other-project/topics/payments","restrict_to_region":true,"message_retention_days":0}' '{"mode":"create","existing_topic":"","restrict_to_region":true,"message_retention_days":0}' create
+  run tofu_vars
+  [ "$status" -eq 0 ]
+  [ "$(echo "$output" | jq -r .mode)" = "import" ]
+  [ "$(echo "$output" | jq -r .existing_topic)" = "projects/other-project/topics/payments" ]
+}
+
 @test "service: import without a full topic name fails" {
   service_context '{"mode":"import","existing_topic":"payments"}'
   run tofu_vars

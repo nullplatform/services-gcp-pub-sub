@@ -48,6 +48,12 @@ fi
 # Stored attributes merged with this action's parameters; parameters win.
 SERVICE_ATTRS=$(echo "$CONTEXT" | jq -c '(.service.attributes // {}) * (.parameters // {})')
 STORED_ATTRS=$(echo "$CONTEXT" | jq -c '.service.attributes // {}')
+# On create the platform already holds the specification's defaults in
+# .service.attributes (mode "create", an empty existing_topic): nothing is
+# fixed yet, so the action's parameters decide.
+if [ "$(echo "$CONTEXT" | jq -r '.type // ""')" = "create" ]; then
+  STORED_ATTRS='{}'
+fi
 
 TOPIC_NAME_RE='[A-Za-z][A-Za-z0-9._~+%-]{2,254}'
 PROJECT_RE='[a-z][a-z0-9-]{4,28}[a-z0-9]'
