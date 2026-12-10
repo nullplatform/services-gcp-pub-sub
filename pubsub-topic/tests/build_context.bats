@@ -239,11 +239,11 @@ link_context() { # <parameters> [stored link attributes]
   [[ "$output" == *"belongs to a nullplatform Pub/Sub service"* ]]
 }
 
-@test "service: importing a topic of the platform's project fails unless labeled or listed" {
+@test "service: importing a topic of the platform's project fails unless labeled" {
   service_context '{"mode":"import","existing_topic":"projects/acme-project/topics/legacy-events"}'
   run tofu_vars
   [ "$status" -ne 0 ]
-  [[ "$output" == *"labeled nullplatform-importable=true or listed in importable_topics"* ]]
+  [[ "$output" == *"only topics labeled nullplatform-importable=true"* ]]
 }
 
 @test "service: a topic of the platform's project labeled nullplatform-importable=true can be imported" {
@@ -270,12 +270,13 @@ link_context() { # <parameters> [stored link attributes]
   [[ "$output" == *"its labels could not be read"* ]]
 }
 
-@test "service: with importable_topics set, a labeled topic of the platform's project can still be imported" {
+@test "service: with importable_topics set, the label does not override the list" {
   export PUBSUB_IMPORTABLE_TOPICS="projects/other-project/topics/payments"
   export TOPIC_LABELS='{"nullplatform-importable":"true"}'
   service_context '{"mode":"import","existing_topic":"projects/acme-project/topics/legacy-events"}'
   run tofu_vars
-  [ "$status" -eq 0 ]
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"not in importable_topics"* ]]
 }
 
 @test "service: a listed topic of the platform's project can be imported" {

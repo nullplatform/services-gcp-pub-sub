@@ -53,12 +53,13 @@ A worker already running keeps the service account it started with until the age
 Which topics can be imported (`scripts/import_policy`, checked when the service is created and again on every link):
 
 - never a topic named `np-ps-*`: it belongs to another service of this platform, so link to that service instead;
-- a topic in the service's own project only when it carries the label `nullplatform-importable=true` or `importable_topics` lists it, since the worker can manage every topic there: the topic's owner (the label) or the platform (the list) decides;
-- any topic in another project otherwise.
+- with `importable_topics` set (`values.yaml` or `PUBSUB_IMPORTABLE_TOPICS`, full names separated by spaces or commas), only the topics it lists, in any project: the platform decides, and no label overrides it;
+- otherwise, a topic in the service's own project only when it carries the label `nullplatform-importable=true`, since the worker can manage every topic there: the topic's owner opts in;
+- otherwise, any topic in another project.
 
-To bring existing topics of the project under nullplatform, their owners label them, e.g. `gcloud pubsub topics update <topic> --update-labels=nullplatform-importable=true`; the worker reads the label with `pubsub.topics.get`, and a topic whose labels it cannot read is not imported. A label is metadata, not a permission: anyone who can update the topic can set it.
+To bring existing topics of the project under nullplatform, their owners label them, e.g. `gcloud pubsub topics update <topic> --update-labels=nullplatform-importable=true`; the worker reads the label with `pubsub.topics.get`, and a topic whose labels it cannot read is not imported.
 
-`importable_topics` (`values.yaml` or `PUBSUB_IMPORTABLE_TOPICS`, full names separated by spaces or commas) restricts imports from other projects to that list; a labeled topic of the service's own project can still be imported.
+A label is metadata, not a permission: anyone with `pubsub.topics.update` on the topic can set it, and the links then grant access to it through the worker. Give that permission only to whoever may also decide who accesses the topic (it is in `roles/pubsub.editor`, which cannot set IAM on its own), or set `importable_topics` so the platform decides instead.
 
 The worker acts on a topic another team owns, so the topic's owner grants the worker's identity (`specs/requirements/gcp` output `worker_principal`):
 
