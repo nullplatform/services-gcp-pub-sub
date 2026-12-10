@@ -53,10 +53,12 @@ A worker already running keeps the service account it started with until the age
 Which topics can be imported (`scripts/import_policy`, checked when the service is created and again on every link):
 
 - never a topic named `np-ps-*`: it belongs to another service of this platform, so link to that service instead;
-- a topic in the service's own project only when `importable_topics` lists it, since the worker can manage every topic there;
+- a topic in the service's own project only when it carries the label `nullplatform-importable=true` or `importable_topics` lists it, since the worker can manage every topic there: the topic's owner (the label) or the platform (the list) decides;
 - any topic in another project otherwise.
 
-`importable_topics` (`values.yaml` or `PUBSUB_IMPORTABLE_TOPICS`, full names separated by spaces or commas) restricts imports to that list, in any project.
+To bring existing topics of the project under nullplatform, their owners label them, e.g. `gcloud pubsub topics update <topic> --update-labels=nullplatform-importable=true`; the worker reads the label with `pubsub.topics.get`, and a topic whose labels it cannot read is not imported. A label is metadata, not a permission: anyone who can update the topic can set it.
+
+`importable_topics` (`values.yaml` or `PUBSUB_IMPORTABLE_TOPICS`, full names separated by spaces or commas) restricts imports from other projects to that list; a labeled topic of the service's own project can still be imported.
 
 The worker acts on a topic another team owns, so the topic's owner grants the worker's identity (`specs/requirements/gcp` output `worker_principal`):
 

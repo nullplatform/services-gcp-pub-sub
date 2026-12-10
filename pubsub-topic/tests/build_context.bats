@@ -9,6 +9,21 @@ setup() {
   printf 'project_id: "acme-project"\nlocation: "us-east1"\ntfstate_bucket: "acme-tfstate"\n' > "$VALUES"
   np() { echo '{"results":[]}'; }
   export -f np
+  # Pub/Sub API stub: an access token from the metadata server and the topic's
+  # labels from TOPIC_LABELS (or a failed read with TOPIC_READ_FAILS).
+  export TOPIC_LABELS='{}'
+  curl() {
+    case "$*" in
+      *metadata.google.internal*) echo '{"access_token":"test-token"}' ;;
+      *pubsub.googleapis.com/v1/projects/*/topics/*)
+        if [ -n "${TOPIC_READ_FAILS:-}" ]; then echo "403 Forbidden" >&2; return 22; fi
+        echo "{\"labels\":${TOPIC_LABELS}}" ;;
+      *) return 1 ;;
+    esac
+  }
+  export -f curl
+  gcloud() { return 1; }
+  export -f gcloud
   export SERVICE_ID_VAL="3f887d63-bed5-4dbb-a522-861c854cfd6d"
   export SERVICE="{\"id\":\"$SERVICE_ID_VAL\",\"slug\":\"Order Events\",\"attributes\":{}}"
 }
@@ -224,11 +239,43 @@ link_context() { # <parameters> [stored link attributes]
   [[ "$output" == *"belongs to a nullplatform Pub/Sub service"* ]]
 }
 
-@test "service: importing a topic of the platform's project fails unless listed" {
+@test "service: importing a topic of the platform's project fails unless labeled or listed" {
   service_context '{"mode":"import","existing_topic":"projects/acme-project/topics/legacy-events"}'
   run tofu_vars
   [ "$status" -ne 0 ]
-  [[ "$output" == *"only topics listed in importable_topics"* ]]
+  [[ "$output" == *"labeled nullplatform-importable=true or listed in importable_topics"* ]]
+}
+
+@test "service: a topic of the platform's project labeled nullplatform-importable=true can be imported" {
+  export TOPIC_LABELS='{"nullplatform-importable":"true","team":"payments"}'
+  service_context '{"mode":"import","existing_topic":"projects/acme-project/topics/legacy-events"}'
+  run tofu_vars
+  [ "$status" -eq 0 ]
+  [ "$(echo "$output" | jq -r .mode)" = "import" ]
+}
+
+@test "service: a label with another value does not allow the import" {
+  export TOPIC_LABELS='{"nullplatform-importable":"false"}'
+  service_context '{"mode":"import","existing_topic":"projects/acme-project/topics/legacy-events"}'
+  run tofu_vars
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"labeled nullplatform-importable=true"* ]]
+}
+
+@test "service: a topic of the platform's project whose labels cannot be read is not imported" {
+  export TOPIC_READ_FAILS=1
+  service_context '{"mode":"import","existing_topic":"projects/acme-project/topics/legacy-events"}'
+  run tofu_vars
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"its labels could not be read"* ]]
+}
+
+@test "service: with importable_topics set, a labeled topic of the platform's project can still be imported" {
+  export PUBSUB_IMPORTABLE_TOPICS="projects/other-project/topics/payments"
+  export TOPIC_LABELS='{"nullplatform-importable":"true"}'
+  service_context '{"mode":"import","existing_topic":"projects/acme-project/topics/legacy-events"}'
+  run tofu_vars
+  [ "$status" -eq 0 ]
 }
 
 @test "service: a listed topic of the platform's project can be imported" {
