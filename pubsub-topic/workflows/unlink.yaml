@@ -1,0 +1,19 @@
+# Revokes the link's access and deletes its subscription (and dead-letter
+# topic), from the link's own state: the app loses access at once. The topic
+# and the other links are untouched.
+include:
+  - "$SERVICE_PATH/workflows/link.yaml"
+
+steps:
+  - name: tofu
+    type: script
+    file: $SERVICE_PATH/scripts/do_tofu
+    action: replace
+    configuration:
+      TOFU_ACTION: destroy
+  - name: write link outputs
+    type: script
+    file: $SERVICE_PATH/scripts/write_link_outputs
+    action: replace
+    configuration:
+      NP_SKIP_TOFU: "true"

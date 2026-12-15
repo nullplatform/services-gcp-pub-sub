@@ -1,0 +1,30 @@
+#!/bin/bash
+set -euo pipefail
+
+# Writes the topic's full name, its project and the service's mode and project
+# back to the service, so the pinned name survives updates and linked apps get
+# PUBSUB_TOPIC and PUBSUB_PROJECT_ID.
+
+cd "$OUTPUT_DIR"
+SERVICE_ID=$(echo "$CONTEXT" | jq -r '.service.id')
+
+if ! OUT=$(tofu output -json 2>&1); then
+  echo "ERROR: 'tofu output -json' failed; service attributes NOT patched:" >&2
+  echo "$OUT" >&2
+  exit 1
+fi
+
+ATTRS=$(printf '%s' "$OUT" | jq -c '{
+  topic_id:      .topic_id.value,
+  topic_project: .topic_project.value,
+  mode:          .mode.value,
+  project_id:    .project_id.value
+} | with_entries(select(.value != null and .value != ""))')
+
+if [ "$(echo "$ATTRS" | jq -r '.topic_id // ""')" = "" ]; then
+  echo "ERROR: no topic_id output; service attributes NOT patched" >&2
+  exit 1
+fi
+
+echo "Updating service ${SERVICE_ID}: $(echo "$ATTRS" | jq -c .)"
+np service patch --id "$SERVICE_ID" --body "{\"attributes\": $ATTRS}"
