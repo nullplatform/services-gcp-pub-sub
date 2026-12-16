@@ -1,5 +1,13 @@
 # Changelog
 
+## [1.0.1](https://github.com/nullplatform/services-gcp-pub-sub/compare/v1.0.0...v1.0.1) (2026-12-16)
+
+
+### Bug Fixes
+
+* **deps:** bump nullplatform/scopes/worker-bridge from 2.0.7 to 2.0.9 ([#2](https://github.com/nullplatform/services-gcp-pub-sub/issues/2)) ([beeb7f2](https://github.com/nullplatform/services-gcp-pub-sub/commit/beeb7f2eea89821aa4a2409870ddb5a273c76552))
+* **deps:** update dependency opentofu/opentofu to v1.13.11 ([#4](https://github.com/nullplatform/services-gcp-pub-sub/issues/4)) ([c1fabc5](https://github.com/nullplatform/services-gcp-pub-sub/commit/c1fabc57c6213b3c5981691b2747e6f57893baba))
+
 ## 1.0.0 (2026-12-15)
 
 
