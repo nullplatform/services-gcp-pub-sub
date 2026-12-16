@@ -3,7 +3,7 @@
 FROM public.ecr.aws/nullplatform/scopes/worker-bridge:2.0.7
 
 # OpenTofu, pinned, so no action downloads it at runtime.
-ARG TOFU_VERSION=1.13.9
+ARG TOFU_VERSION=1.13.11
 # The tarballs' SHA-256, from the release's tofu_<version>_SHA256SUMS. Pinned
 # here rather than fetched with the tarball, so a tampered release fails the
 # build. Update both with TOFU_VERSION.
