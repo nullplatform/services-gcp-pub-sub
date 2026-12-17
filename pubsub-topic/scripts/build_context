@@ -317,86 +317,45 @@ if [ "${ACTION_SOURCE:-}" = "link" ]; then
     echo "WARNING: push_service_account is not set: push requests to ${LINK_PUSH_ENDPOINT} carry no token, so the endpoint cannot verify they come from Pub/Sub." >&2
   fi
 
-  # Who gets the role: the Kubernetes service account the scopes create for
-  # this app and environment when they run with IAM.MODE gke (nullplatform/scopes),
-  # np-<application id>-<environment>, in the namespace the app's scopes run in.
-  # The name is derived, not looked up: the binding can exist before the service
-  # account does, and every scope of the app in that environment shares it.
+  # Who gets the access. Two kinds of identity, both Kubernetes service
+  # accounts reached through Workload Identity:
+  #   - per scope: a scope run by nullplatform/scopes with IAM.IDENTITY scope
+  #     has a service account of its own, np-scope-<scope id>, and publishes it
+  #     in its service's attributes as scope_identity {namespace, name};
+  #   - shared: otherwise every scope of the app in an environment runs as
+  #     np-<application id>-<environment> (IAM.MODE gke), derived here with the
+  #     same rule the scopes use.
+  # A link to a scope grants that scope. A link to dimensions grants every scope
+  # of the app whose dimensions include the link's; with none yet, the shared
+  # identity of the link's environment. The scopes re-apply the links that
+  # match them when they are created or deleted, so the grants follow them.
   # app_k8s_namespace mirrors the scopes' cluster.namespace: a fixed name, or a
-  # pattern rendered below.
-  # Both settings resolve values.yaml -> worker environment -> default, so an
-  # organization can set them in its IaC only (the agent's extra_envs).
+  # pattern rendered below. Both settings resolve values.yaml -> worker
+  # environment -> default, so an organization can set them in its IaC only
+  # (the agent's extra_envs).
   APP_K8S_NAMESPACE_CONFIG=$(first_non_empty "$(yaml_value "app_k8s_namespace" "$VALUES")" "${PUBSUB_APP_K8S_NAMESPACE:-}" "nullplatform")
-  # identity_dimension: the dimension whose value names the identity. It must be
-  # the dimension the scopes' IAM (IAM.MODE gke) names the service account by.
+  # identity_dimension: the dimension whose value names the shared identity. It
+  # must be the dimension the scopes' IAM (IAM.MODE gke) names it by.
   IDENTITY_DIMENSION=$(first_non_empty "$(yaml_value "identity_dimension" "$VALUES")" "${PUBSUB_IDENTITY_DIMENSION:-}" "environment")
   if [[ ! "$IDENTITY_DIMENSION" =~ ^[A-Za-z0-9_-]+$ ]]; then
     echo "ERROR: invalid identity_dimension '${IDENTITY_DIMENSION}' (a dimension key: letters, digits, '_' and '-')" >&2
     exit 1
   fi
 
-  APP_K8S_NAMESPACE=""
-  LINK_ENVIRONMENT=""
-  APP_K8S_SERVICE_ACCOUNT=""
-  if [ "$(echo "$CONTEXT" | jq -r '.type // ""')" != "delete" ]; then
-    # The environment (the identity_dimension value): the link's own dimensions (a link to dimensions), else the
-    # dimensions of the scope it is linked to, from the notification or, when the
-    # notification carries only the scope id, from the API. An unlink needs none:
-    # destroy revokes what the link's state holds.
-    LINK_SCOPE_ID=$(echo "$CONTEXT" | jq -r '.link.scope.id // "" | tostring')
-    LINK_SCOPE=$(echo "$CONTEXT" | jq -c '.link.scope // {} | if type == "object" then . else {} end')
-    LINK_ENVIRONMENT=$(echo "$CONTEXT" | jq -r --arg d "$IDENTITY_DIMENSION" '.link.dimensions[$d] // .link.scope.dimensions[$d] // ""')
-    if [ -z "$LINK_ENVIRONMENT" ] && [ -n "$LINK_SCOPE_ID" ]; then
-      if [[ ! "$LINK_SCOPE_ID" =~ ^[0-9]+$ ]]; then
-        echo "ERROR: invalid .link.scope.id '${LINK_SCOPE_ID}'" >&2
-        exit 1
-      fi
-      if ! SCOPE_OUT=$(np scope read --id "$LINK_SCOPE_ID" --format json 2>&1); then
-        echo "ERROR: could not read scope ${LINK_SCOPE_ID} of link ${LINK_ID}: ${SCOPE_OUT}" >&2
-        exit 1
-      fi
-      LINK_ENVIRONMENT=$(printf '%s' "$SCOPE_OUT" | jq -r --arg d "$IDENTITY_DIMENSION" '.dimensions[$d] // ""' 2>/dev/null) || LINK_ENVIRONMENT=""
-      LINK_SCOPE=$(printf '%s' "$SCOPE_OUT" | jq -c '. // {}' 2>/dev/null) || LINK_SCOPE='{}'
-    fi
-    if [ -z "$LINK_ENVIRONMENT" ]; then
-      echo "ERROR: link ${LINK_ID} has no '${IDENTITY_DIMENSION}' dimension: link the service to that dimension, or to a scope that has it." >&2
-      echo "       The topic is granted to the app's identity per '${IDENTITY_DIMENSION}' (np-<application id>-<value>);" >&2
-      echo "       a link without it is not supported in this version (identity_dimension must match the scopes' IAM)." >&2
-      exit 1
-    fi
+  K8S_NAME_RE='^[a-z0-9]([a-z0-9-]*[a-z0-9])?$'
 
-    # Kubernetes service account name; nullplatform/scopes (IAM.MODE gke) derives
-    # the same name with the same rule, so keep both in step. The rule is
-    # injective (two environments never share a name), so nothing is rewritten:
-    #   1. environment = the value of the identity_dimension dimension
-    #      (default "environment"), ASCII lowercased;
-    #   2. it must then be a DNS-1123 label, ^[a-z0-9]([a-z0-9-]*[a-z0-9])?$,
-    #      or the link fails;
-    #   3. name = "np-<application id>-<environment>"; over 63 characters, the
-    #      link fails (never truncated).
-    _env=$(printf '%s' "$LINK_ENVIRONMENT" | LC_ALL=C tr '[:upper:]' '[:lower:]')
-    if [[ ! "$_env" =~ ^[a-z0-9]([a-z0-9-]*[a-z0-9])?$ ]]; then
-      echo "ERROR: environment '${LINK_ENVIRONMENT}' of link ${LINK_ID} is not a valid Kubernetes name once lowercased" >&2
-      echo "       (letters, digits and '-', starting and ending with a letter or digit)" >&2
-      exit 1
-    fi
-    _prefix="np-${APPLICATION_ID}-"
-    if [ $(( ${#_prefix} + ${#_env} )) -gt 63 ]; then
-      echo "ERROR: service account name '${_prefix}${_env}' of link ${LINK_ID} exceeds 63 characters" >&2
-      exit 1
-    fi
-    APP_K8S_SERVICE_ACCOUNT="${_prefix}${_env}"
-
-    # The namespace, as nullplatform/scopes resolves cluster.namespace
-    # (k8s/utils/resolve_k8s_namespace): a value without "{" is used as is; a
-    # pattern is rendered by the scopes' engine (scripts/render_k8s_namespace)
-    # with a 63-character budget, against a context shaped like the scope's:
-    # .application, .namespace and .account (id and slug, from the API), and
-    # .scope, the linked scope with .dimensions set to the link's dimensions (for
-    # a link to dimensions, only .scope.dimensions). A placeholder with no value
-    # here, e.g. {.scope.slug} on a link to dimensions, fails the link.
-    # Not mirrored: the scopes keep the namespace a scope already runs in when
-    # the pattern changes later, and check the namespace in the cluster.
+  # _render_app_namespace: sets APP_K8S_NAMESPACE from app_k8s_namespace for the
+  # scope in $LINK_SCOPE (as nullplatform/scopes k8s/utils/resolve_k8s_namespace
+  # resolves cluster.namespace): a value without "{" is used as is; a pattern is
+  # rendered by the scopes' engine (scripts/render_k8s_namespace) with a
+  # 63-character budget, against a context shaped like the scope's:
+  # .application, .namespace and .account (id and slug, from the API), and
+  # .scope, the scope with .dimensions set to the link's dimensions (for a link
+  # to dimensions with no scope yet, only .scope.dimensions). A placeholder with
+  # no value, e.g. {.scope.slug} with no scope, fails the link. Not mirrored:
+  # the scopes keep the namespace a scope already runs in when the pattern
+  # changes later, and check the namespace in the cluster.
+  _render_app_namespace() {
     if [[ "$APP_K8S_NAMESPACE_CONFIG" == *"{"* ]]; then
       _np_read() { # <entity> <id>: prints the entity as JSON or fails the link
         local out
@@ -406,13 +365,13 @@ if [ "${ACTION_SOURCE:-}" = "link" ]; then
         fi
         printf '%s' "$out"
       }
-      _app=$(_np_read application "$APPLICATION_ID") || exit 1
+      _app=$(_np_read application "$APPLICATION_ID") || return 1
       _ns='{}'; _acc='{}'
       if [[ "$APP_K8S_NAMESPACE_CONFIG" == *"{.namespace"* || "$APP_K8S_NAMESPACE_CONFIG" == *"{.account"* ]]; then
-        _ns=$(_np_read namespace "$(printf '%s' "$_app" | jq -r '.namespace_id // ""')") || exit 1
+        _ns=$(_np_read namespace "$(printf '%s' "$_app" | jq -r '.namespace_id // ""')") || return 1
       fi
       if [[ "$APP_K8S_NAMESPACE_CONFIG" == *"{.account"* ]]; then
-        _acc=$(_np_read account "$(printf '%s' "$_ns" | jq -r '.account_id // ""')") || exit 1
+        _acc=$(_np_read account "$(printf '%s' "$_ns" | jq -r '.account_id // ""')") || return 1
       fi
       _render_context=$(jq -nc --argjson app "$_app" --argjson ns "$_ns" --argjson acc "$_acc" \
         --argjson scope "$LINK_SCOPE" --argjson link_dims "$(echo "$CONTEXT" | jq -c '.link.dimensions // {}')" '
@@ -424,20 +383,178 @@ if [ "${ACTION_SOURCE:-}" = "link" ]; then
       source "$SERVICE_PATH/scripts/render_k8s_namespace"
       if ! APP_K8S_NAMESPACE=$(CONTEXT="$_render_context" np_name_render 63 "$APP_K8S_NAMESPACE_CONFIG"); then
         echo "ERROR: could not render app_k8s_namespace '${APP_K8S_NAMESPACE_CONFIG}' for link ${LINK_ID} (see the message above)" >&2
-        exit 1
+        return 1
       fi
     else
       APP_K8S_NAMESPACE="$APP_K8S_NAMESPACE_CONFIG"
     fi
-    if [ "${#APP_K8S_NAMESPACE}" -gt 63 ] || [[ ! "$APP_K8S_NAMESPACE" =~ ^[a-z0-9]([a-z0-9-]*[a-z0-9])?$ ]] \
+    if [ "${#APP_K8S_NAMESPACE}" -gt 63 ] || [[ ! "$APP_K8S_NAMESPACE" =~ $K8S_NAME_RE ]] \
        || [ "$APP_K8S_NAMESPACE" = "default" ] || [[ "$APP_K8S_NAMESPACE" == kube-* ]]; then
       echo "ERROR: app_k8s_namespace '${APP_K8S_NAMESPACE_CONFIG}' gives '${APP_K8S_NAMESPACE}', not a valid Kubernetes namespace (DNS-1123 label, never default or kube-*)" >&2
+      return 1
+    fi
+  }
+
+  # _shared_identity <environment>: the shared service account of the app in
+  # that environment, np-<application id>-<environment>, in the namespace of
+  # $LINK_SCOPE. nullplatform/scopes (IAM.MODE gke) derives the same name with
+  # the same rule, so keep both in step. The rule is one-to-one (two
+  # environments never share a name), so nothing is rewritten:
+  #   1. environment = the value of the identity_dimension dimension
+  #      (default "environment"), ASCII lowercased;
+  #   2. it must then be a DNS-1123 label, ^[a-z0-9]([a-z0-9-]*[a-z0-9])?$,
+  #      or the link fails;
+  #   3. name = "np-<application id>-<environment>"; over 63 characters, the
+  #      link fails (never truncated).
+  # Prints {namespace, service_account}.
+  _shared_identity() {
+    local _env _prefix
+    _env=$(printf '%s' "$1" | LC_ALL=C tr '[:upper:]' '[:lower:]')
+    if [[ ! "$_env" =~ $K8S_NAME_RE ]]; then
+      echo "ERROR: environment '${1}' of link ${LINK_ID} is not a valid Kubernetes name once lowercased" >&2
+      echo "       (letters, digits and '-', starting and ending with a letter or digit)" >&2
+      return 1
+    fi
+    _prefix="np-${APPLICATION_ID}-"
+    if [ $(( ${#_prefix} + ${#_env} )) -gt 63 ]; then
+      echo "ERROR: service account name '${_prefix}${_env}' of link ${LINK_ID} exceeds 63 characters" >&2
+      return 1
+    fi
+    _render_app_namespace || return 1
+    jq -nc --arg ns "$APP_K8S_NAMESPACE" --arg sa "${_prefix}${_env}" '{namespace: $ns, service_account: $sa}'
+  }
+
+  # _scope_identity <scope json>: the scope's own service account, from the
+  # scope_identity attribute of its service. Prints {namespace,
+  # service_account}, or nothing when the scope has none (it runs as the shared
+  # identity). Service attributes can be written through the API, so the value
+  # must be exactly what the scopes issue: the name np-scope-<that scope id>, in
+  # the app's namespace (app_k8s_namespace rendered for that scope). Anything
+  # else fails the link instead of granting another identity.
+  _scope_identity() {
+    local _scope="$1" _sid _iid _svc _ident _ns _name
+    _sid=$(printf '%s' "$_scope" | jq -r '.id // "" | tostring')
+    _iid=$(printf '%s' "$_scope" | jq -r '.instance_id // ""')
+    [ -z "$_iid" ] && return 0
+    if [[ ! "$_iid" =~ ^[A-Za-z0-9-]+$ ]]; then
+      echo "ERROR: invalid instance_id '${_iid}' on scope ${_sid}" >&2
+      return 1
+    fi
+    if ! _svc=$(np service read --id "$_iid" --format json 2>&1); then
+      echo "ERROR: could not read the service of scope ${_sid} to find its identity: ${_svc}" >&2
+      return 1
+    fi
+    _ident=$(printf '%s' "$_svc" | jq -c '.attributes.scope_identity // empty | select(type == "object")' 2>/dev/null) || _ident=""
+    [ -z "$_ident" ] && return 0
+    _ns=$(printf '%s' "$_ident" | jq -r '.namespace // ""')
+    _name=$(printf '%s' "$_ident" | jq -r '.name // ""')
+    if [ "$_name" != "np-scope-${_sid}" ]; then
+      echo "ERROR: scope ${_sid} has a scope_identity the scopes do not issue (${_ns}/${_name}); refusing to grant it" >&2
+      return 1
+    fi
+    LINK_SCOPE=$(printf '%s' "$_scope" | jq -c --argjson d "$LINK_DIMENSIONS" '. + {dimensions: ((.dimensions // {}) + $d)}')
+    _render_app_namespace || return 1
+    if [ "$_ns" != "$APP_K8S_NAMESPACE" ]; then
+      echo "ERROR: scope ${_sid} has a scope_identity in namespace '${_ns}', not the app's '${APP_K8S_NAMESPACE}' (app_k8s_namespace); refusing to grant it" >&2
+      return 1
+    fi
+    jq -nc --arg ns "$_ns" --arg sa "$_name" '{namespace: $ns, service_account: $sa}'
+  }
+
+  APP_K8S_NAMESPACE=""
+  LINK_ENVIRONMENT=""
+  APP_K8S_SERVICE_ACCOUNT=""
+  WORKLOAD_IDENTITIES='[]'
+  if [ "$(echo "$CONTEXT" | jq -r '.type // ""')" != "delete" ]; then
+    LINK_DIMENSIONS=$(echo "$CONTEXT" | jq -c '.link.dimensions // {} | if type == "object" then . else {} end')
+    # A link to a scope: .link.scope, or the scope level of the link's NRN.
+    LINK_SCOPE_ID=$(echo "$CONTEXT" | jq -r '
+      (.link.scope.id // "" | tostring) as $s
+      | if $s != "" then $s
+        else ((.link.entity.nrn // .link.entity_nrn // "") | capture("scope=(?<id>[0-9]+)").id // "")
+        end')
+    if [ -n "$LINK_SCOPE_ID" ] && [[ ! "$LINK_SCOPE_ID" =~ ^[0-9]+$ ]]; then
+      echo "ERROR: invalid scope id '${LINK_SCOPE_ID}' on link ${LINK_ID}" >&2
       exit 1
     fi
-    echo "Link ${LINK_ID}: application ${APPLICATION_ID}, ${IDENTITY_DIMENSION} '${LINK_ENVIRONMENT}' -> ${APP_K8S_NAMESPACE}/${APP_K8S_SERVICE_ACCOUNT}"
+
+    # The scopes the link covers.
+    if [ -n "$LINK_SCOPE_ID" ]; then
+      if ! SCOPE_OUT=$(np scope read --id "$LINK_SCOPE_ID" --format json 2>&1); then
+        echo "ERROR: could not read scope ${LINK_SCOPE_ID} of link ${LINK_ID}: ${SCOPE_OUT}" >&2
+        exit 1
+      fi
+      # Only a scope of the linking app.
+      _scope_app=$(printf '%s' "$SCOPE_OUT" | jq -r '(.application_id // "" | tostring) as $a
+        | if $a != "" then $a else ((.nrn // "") | capture("application=(?<id>[0-9]+)").id // "") end' 2>/dev/null) || _scope_app=""
+      if [ "$_scope_app" != "$APPLICATION_ID" ]; then
+        echo "ERROR: scope ${LINK_SCOPE_ID} of link ${LINK_ID} belongs to application '${_scope_app}', not ${APPLICATION_ID}; refusing to grant it" >&2
+        exit 1
+      fi
+      LINK_SCOPES=$(printf '%s' "$SCOPE_OUT" | jq -c '[.]')
+    else
+      if ! SCOPES_OUT=$(np scope list --application-id "$APPLICATION_ID" --all --limit 200 --format json 2>&1); then
+        echo "ERROR: could not list the scopes of application ${APPLICATION_ID} for link ${LINK_ID}: ${SCOPES_OUT}" >&2
+        exit 1
+      fi
+      # Scopes not deleted or being deleted whose dimensions include every one of
+      # the link's (values compared lowercased, as the scopes name identities).
+      if ! LINK_SCOPES=$(printf '%s' "$SCOPES_OUT" | jq -c --argjson dims "$LINK_DIMENSIONS" '
+          (if type == "array" then . elif type == "object" and (.results | type) == "array" then .results
+           else error("unexpected np scope list output") end)
+          | [.[] | select((.status // "" | IN("deleted", "deleting")) | not)
+              | select(. as $s | all($dims | to_entries[];
+                  (($s.dimensions // {})[.key] // "" | tostring | ascii_downcase) == (.value | tostring | ascii_downcase)))]' 2>&1); then
+        echo "ERROR: could not read the scopes of application ${APPLICATION_ID}: ${LINK_SCOPES}" >&2
+        exit 1
+      fi
+    fi
+
+    # Each scope's identity: its own, or the shared one of its environment.
+    _identities=()
+    while IFS= read -r _scope; do
+      [ -z "$_scope" ] && continue
+      _sid=$(printf '%s' "$_scope" | jq -r '.id | tostring')
+      _ident=$(_scope_identity "$_scope") || exit 1
+      if [ -n "$_ident" ]; then
+        _identities+=("$_ident")
+        continue
+      fi
+      LINK_SCOPE=$(printf '%s' "$_scope" | jq -c --argjson d "$LINK_DIMENSIONS" '. + {dimensions: ((.dimensions // {}) + $d)}')
+      _env=$(printf '%s' "$LINK_SCOPE" | jq -r --arg d "$IDENTITY_DIMENSION" '.dimensions[$d] // "" | tostring')
+      if [ -z "$_env" ]; then
+        echo "ERROR: scope ${_sid} of link ${LINK_ID} has no '${IDENTITY_DIMENSION}' dimension and no identity of its own." >&2
+        echo "       Run the scopes with IAM.IDENTITY scope, or give the scope that dimension (identity_dimension must match the scopes' IAM)." >&2
+        exit 1
+      fi
+      _ident=$(_shared_identity "$_env") || exit 1
+      _identities+=("$_ident")
+    done < <(printf '%s' "$LINK_SCOPES" | jq -c '.[]')
+
+    # A link to dimensions with no scope yet: the shared identity of its
+    # environment, so a scope created later without an identity of its own
+    # already has access.
+    if [ "${#_identities[@]}" -eq 0 ]; then
+      LINK_SCOPE=$(jq -nc --argjson d "$LINK_DIMENSIONS" '{dimensions: $d}')
+      _env=$(printf '%s' "$LINK_DIMENSIONS" | jq -r --arg d "$IDENTITY_DIMENSION" '.[$d] // "" | tostring')
+      if [ -z "$_env" ]; then
+        echo "ERROR: link ${LINK_ID} has no '${IDENTITY_DIMENSION}' dimension and covers no scope yet: link it to a scope, to that dimension, or create a scope first." >&2
+        exit 1
+      fi
+      _ident=$(_shared_identity "$_env") || exit 1
+      _identities+=("$_ident")
+    fi
+
+    WORKLOAD_IDENTITIES=$(printf '%s\n' "${_identities[@]}" | jq -sc 'unique_by(.namespace + "/" + .service_account)')
+    # The shared identity, for the messages and the outputs below: the first
+    # one granted, if any.
+    APP_K8S_NAMESPACE=$(echo "$WORKLOAD_IDENTITIES" | jq -r '.[0].namespace // ""')
+    APP_K8S_SERVICE_ACCOUNT=$(echo "$WORKLOAD_IDENTITIES" | jq -r '.[0].service_account // ""')
+    LINK_ENVIRONMENT=$(printf '%s' "$LINK_DIMENSIONS" | jq -r --arg d "$IDENTITY_DIMENSION" '.[$d] // "" | tostring')
+    echo "Link ${LINK_ID}: application ${APPLICATION_ID}${LINK_SCOPE_ID:+, scope ${LINK_SCOPE_ID}} -> $(echo "$WORKLOAD_IDENTITIES" | jq -r '[.[] | "\(.namespace)/\(.service_account)"] | join(", ")')"
   fi
 
   export LINK_ID APPLICATION_ID LINK_ACCESS LINK_DELIVERY LINK_PUSH_ENDPOINT LINK_ACK_DEADLINE LINK_RETENTION_DAYS
   export LINK_FILTER LINK_ORDERING LINK_EXACTLY_ONCE LINK_DLQ_ATTEMPTS LINK_SUBSCRIPTION_NAME PUSH_SERVICE_ACCOUNT
-  export LINK_ENVIRONMENT APP_K8S_NAMESPACE APP_K8S_SERVICE_ACCOUNT
+  export LINK_ENVIRONMENT APP_K8S_NAMESPACE APP_K8S_SERVICE_ACCOUNT WORKLOAD_IDENTITIES
 fi

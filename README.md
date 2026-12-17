@@ -17,12 +17,22 @@ A Pub/Sub topic per service, and access to it per app through a link: publish to
 ## Identity model
 The worker runs as a Kubernetes service account through Workload Identity, with no keys: the agent's by default, or one of its own (see [Worker service account](#worker-service-account)).
 
-Linked apps get access as their own identity, one per application and environment, so only the linked app reaches the topic or its subscription. This **requires the scopes to run with `IAM.ENABLED: true` and `IAM.MODE: gke`** ([nullplatform/scopes](https://github.com/nullplatform/scopes), Kubernetes scope): the scopes of an app in an environment then run as the Kubernetes service account `np-<application id>-<environment>`, in the app's namespace. The link grants to `principal://iam.googleapis.com/projects/<project number>/locations/global/workloadIdentityPools/<project id>.svc.id.goog/subject/ns/<namespace>/sa/np-<application id>-<environment>`.
+Linked apps get access as their own identity, so only the linked app reaches the topic or its subscription. This **requires the scopes to run with `IAM.ENABLED: true` and `IAM.MODE: gke`** ([nullplatform/scopes](https://github.com/nullplatform/scopes), Kubernetes scope). The link grants to the Workload Identity principal of a Kubernetes service account, `principal://iam.googleapis.com/projects/<project number>/locations/global/workloadIdentityPools/<project id>.svc.id.goog/subject/ns/<namespace>/sa/<name>`, one per scope the link covers:
 
-- **Environment:** the value of the identity dimension, `environment` unless `identity_dimension` says otherwise, from the link's dimensions or, for a link to a scope, from that scope's. A link without it fails. `identity_dimension` **has to be the same dimension the scopes' IAM (`IAM.MODE: gke`) names the service account by**.
-- **Name:** `<environment>` is the dimension value in lowercase, which must be a DNS-1123 label; `np-<application id>-<environment>` must fit in 63 characters. Nothing is rewritten or truncated.
-- **Namespace:** `app_k8s_namespace` (`values.yaml` or `PUBSUB_APP_K8S_NAMESPACE`), set to the scopes' `cluster.namespace`; `nullplatform` by default. A pattern such as `{.namespace.slug}` or `{.namespace.slug}-{.scope.dimensions.environment}` is rendered per link with the scopes' own engine (`scripts/render_k8s_namespace`, ported from nullplatform/scopes `k8s/naming/resolve_names`).
-- **Every scope of the app in that environment** gets access, including scopes created after the link. The binding works before the service account exists and takes effect when the scopes run with it.
+- **A scope with an identity of its own** (the scopes run with `IAM.IDENTITY: scope`): the service account `np-scope-<scope id>`, read from the `scope_identity` attribute (`{namespace, name}`) of the scope's service. Only that name, in the app's namespace (`app_k8s_namespace` rendered for the scope), is accepted; any other value fails the link. A link to a scope accepts only a scope of the linking app.
+- **Any other scope:** the app's shared service account in the scope's environment, `np-<application id>-<environment>`, derived with the scopes' own rule:
+  - **Environment:** the value of the identity dimension, `environment` unless `identity_dimension` says otherwise. `identity_dimension` **has to be the same dimension the scopes' IAM (`IAM.MODE: gke`) names the service account by**.
+  - **Name:** `<environment>` is the dimension value in lowercase, which must be a DNS-1123 label; `np-<application id>-<environment>` must fit in 63 characters. Nothing is rewritten or truncated.
+  - **Namespace:** `app_k8s_namespace` (`values.yaml` or `PUBSUB_APP_K8S_NAMESPACE`), set to the scopes' `cluster.namespace`; `nullplatform` by default. A pattern such as `{.namespace.slug}` or `{.namespace.slug}-{.scope.dimensions.environment}` is rendered per scope with the scopes' own engine (`scripts/render_k8s_namespace`, ported from nullplatform/scopes `k8s/naming/resolve_names`).
+
+Which scopes a link covers:
+
+- **A link to a scope:** that scope only.
+- **A link to dimensions:** every scope of the app, not deleted or being deleted, whose dimensions include all of the link's (values compared lowercased). With no such scope yet, the shared identity of the link's environment, so a link can exist before its scopes; a link without that dimension then fails.
+- **Scopes created after the link:** a shared identity already has access, so a scope created later that runs as it needs nothing. A scope with an identity of its own gets access when the link is updated, which works out again which scopes it covers; a deleted scope loses it the same way (until then its binding stays, on a service account that no longer exists).
+
+The link records the principals it granted in `granted_to`.
+
 - The cluster's Workload Identity pool must be the service's project (`<project id>.svc.id.goog`). Every GKE cluster with Workload Identity in that project shares it, so a pod with the same namespace and service account name in another cluster of the project gets the same access. Only the nullplatform agent (and cluster admins) should be able to create service accounts in the apps' namespace.
 
 ### Worker service account

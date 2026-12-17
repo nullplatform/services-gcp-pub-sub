@@ -93,18 +93,23 @@ if [ "$STATE_MODE" = "import" ] && [ "$ACTION_TYPE" != "delete" ]; then
   fi
 fi
 
-# Who gets the access: np-<application id>-<environment> in the app's
-# namespace, derived by build_context. An unlink needs no identity: destroy
-# revokes what the link's state holds, even after the scopes are gone.
+# Who gets the access: the identities build_context resolved, one per scope
+# the link covers (its own service account, or the shared
+# np-<application id>-<environment>). An unlink needs none: destroy revokes
+# what the link's state holds, even after the scopes are gone.
 if [ "$ACTION_TYPE" = "delete" ]; then
   WORKLOAD_IDENTITIES='[]'
   echo "Link ${LINK_ID}: revoking its access on ${STATE_TOPIC} and deleting its subscription, if any"
 else
-  WORKLOAD_IDENTITIES=$(jq -nc --arg ns "$APP_K8S_NAMESPACE" --arg sa "$APP_K8S_SERVICE_ACCOUNT" \
-    '[{namespace: $ns, service_account: $sa}]')
-  echo "Link ${LINK_ID}: ${LINK_ACCESS} on ${STATE_TOPIC} for ${APP_K8S_NAMESPACE}/${APP_K8S_SERVICE_ACCOUNT} (environment '${LINK_ENVIRONMENT}')"
+  if [ "$(echo "${WORKLOAD_IDENTITIES:-[]}" | jq 'length')" -eq 0 ]; then
+    echo "ERROR: no identity to grant for link ${LINK_ID}" >&2
+    exit 1
+  fi
+  echo "Link ${LINK_ID}: ${LINK_ACCESS} on ${STATE_TOPIC} for $(echo "$WORKLOAD_IDENTITIES" | jq -r '[.[] | "\(.namespace)/\(.service_account)"] | join(", ")')"
   [[ "$LINK_ACCESS" == *subscribe ]] && echo "  subscription projects/${PROJECT_ID}/subscriptions/${LINK_SUBSCRIPTION_NAME} (${LINK_DELIVERY}${LINK_FILTER:+, filter: ${LINK_FILTER}})"
-  echo "WARNING: access works only if the app's scopes run with IAM.ENABLED=true and IAM.MODE=gke (nullplatform/scopes), so their pods use ${APP_K8S_SERVICE_ACCOUNT}. Otherwise the link succeeds and the app gets 403 on Pub/Sub. The access applies from the scopes' next deploy." >&2
+  if [ "$(echo "$WORKLOAD_IDENTITIES" | jq '[.[] | select(.service_account | startswith("np-scope-") | not)] | length')" -gt 0 ]; then
+    echo "WARNING: a shared identity (np-<application id>-<environment>) works only if the app's scopes run with IAM.ENABLED=true and IAM.MODE=gke (nullplatform/scopes), so their pods use it. Otherwise the link succeeds and the app gets 403 on Pub/Sub. The access applies from the scopes' next deploy." >&2
+  fi
 fi
 
 mkdir -p "$OUTPUT_DIR"

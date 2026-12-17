@@ -1,9 +1,9 @@
-# A link gives the linked app's Kubernetes service account in the link's
-# environment, np-<application id>-<environment>, access through Workload
-# Identity: no Google service account and no key. The scopes create that
-# service account when they run with IAM.MODE gke, and every scope of the app in
-# that environment runs as it. The binding may precede it: GCP accepts a
-# principal that does not exist yet, and access starts when the scopes use it.
+# A link gives the scopes it covers access through Workload Identity: each
+# scope's own Kubernetes service account (np-scope-<scope id>) or the app's
+# shared one in the scope's environment (np-<application id>-<environment>);
+# build_context resolves which. No Google service account and no key. The
+# binding may precede the service account: GCP accepts a principal that does
+# not exist yet, and access starts when the scopes use it.
 #
 # publish:   roles/pubsub.publisher on the topic.
 # subscribe: a subscription of the link's own, in the service's project, and

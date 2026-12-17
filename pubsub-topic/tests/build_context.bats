@@ -205,6 +205,136 @@ link_context() { # <parameters> [stored link attributes]
   [[ "$output" == *"has no 'environment' dimension"* ]]
 }
 
+# --- link: identities per scope ------------------------------------------------
+# np stub: scope list from MOCK_SCOPES, scope read from MOCK_SCOPE, service read
+# from MOCK_SERVICES (an object keyed by service id).
+
+np_scopes_stub() {
+  np() {
+    case "$1 $2" in
+      "scope list") echo "${MOCK_SCOPES:-[]}" ;;
+      "scope read") echo "${MOCK_SCOPE:-{\}}" ;;
+      "service read")
+        local id="${4:-}"
+        echo "${MOCK_SERVICES:-{\}}" | jq -c --arg id "$id" '.[$id] // {"attributes":{}}' ;;
+      *) echo '{"results":[]}' ;;
+    esac
+  }
+  export -f np
+}
+
+identities() {
+  bash -c 'source "$SCRIPT" >/dev/null && jq -nc --argjson w "$WORKLOAD_IDENTITIES" "{w: \$w}"'
+}
+
+@test "link to dimensions: each matching scope with its own identity is granted" {
+  np_scopes_stub
+  export MOCK_SCOPES='[{"id":11,"status":"active","instance_id":"svc-11","dimensions":{"environment":"development"}},
+                       {"id":12,"status":"active","instance_id":"svc-12","dimensions":{"environment":"Development","country":"ar"}},
+                       {"id":13,"status":"active","instance_id":"svc-13","dimensions":{"environment":"production"}}]'
+  export MOCK_SERVICES='{"svc-11":{"attributes":{"scope_identity":{"namespace":"nullplatform","name":"np-scope-11"}}},
+                         "svc-12":{"attributes":{"scope_identity":{"namespace":"nullplatform","name":"np-scope-12"}}},
+                         "svc-13":{"attributes":{"scope_identity":{"namespace":"nullplatform","name":"np-scope-13"}}}}'
+  link_context '{}'
+  run identities
+  [ "$status" -eq 0 ]
+  [ "$(echo "$output" | jq -c '[.w[].service_account]')" = '["np-scope-11","np-scope-12"]' ]
+}
+
+@test "link to dimensions: deleted and deleting scopes are left out" {
+  np_scopes_stub
+  export MOCK_SCOPES='[{"id":11,"status":"deleting","instance_id":"svc-11","dimensions":{"environment":"development"}},
+                       {"id":12,"status":"active","instance_id":"svc-12","dimensions":{"environment":"development"}}]'
+  export MOCK_SERVICES='{"svc-11":{"attributes":{"scope_identity":{"namespace":"nullplatform","name":"np-scope-11"}}},
+                         "svc-12":{"attributes":{"scope_identity":{"namespace":"nullplatform","name":"np-scope-12"}}}}'
+  link_context '{}'
+  run identities
+  [ "$status" -eq 0 ]
+  [ "$(echo "$output" | jq -c '[.w[].service_account]')" = '["np-scope-12"]' ]
+}
+
+@test "link to dimensions: a scope without its own identity gets the shared one" {
+  np_scopes_stub
+  export MOCK_SCOPES='[{"id":11,"status":"active","instance_id":"svc-11","dimensions":{"environment":"development"}},
+                       {"id":12,"status":"active","instance_id":"svc-12","dimensions":{"environment":"development"}},
+                       {"id":14,"status":"active","dimensions":{"environment":"development"}}]'
+  export MOCK_SERVICES='{"svc-11":{"attributes":{"scope_identity":{"namespace":"nullplatform","name":"np-scope-11"}}}}'
+  link_context '{}'
+  run identities
+  [ "$status" -eq 0 ]
+  [ "$(echo "$output" | jq -c '[.w[].service_account] | sort')" = '["np-123-development","np-scope-11"]' ]
+}
+
+@test "link to dimensions: with no scope yet the environment's shared identity is granted" {
+  np_scopes_stub
+  export MOCK_SCOPES='[]'
+  link_context '{}'
+  run identities
+  [ "$status" -eq 0 ]
+  [ "$(echo "$output" | jq -c '[.w[].service_account]')" = '["np-123-development"]' ]
+}
+
+@test "link to a scope: only that scope is granted, whatever its environment" {
+  np_scopes_stub
+  export MOCK_SCOPE='{"id":21,"application_id":123,"status":"active","instance_id":"svc-21","dimensions":{"environment":"production"}}'
+  export MOCK_SERVICES='{"svc-21":{"attributes":{"scope_identity":{"namespace":"nullplatform","name":"np-scope-21"}}}}'
+  export ACTION_SOURCE=link
+  export CONTEXT="{\"type\":\"create\",\"service\":$SERVICE,\"link\":{\"id\":\"l-2\",\"entity_nrn\":\"organization=1:account=2:namespace=3:application=123:scope=21\",\"attributes\":{}},\"parameters\":{}}"
+  run identities
+  [ "$status" -eq 0 ]
+  [ "$(echo "$output" | jq -c .w)" = '[{"namespace":"nullplatform","service_account":"np-scope-21"}]' ]
+}
+
+@test "link: a scope_identity with another scope's name is refused" {
+  np_scopes_stub
+  export MOCK_SCOPES='[{"id":11,"status":"active","instance_id":"svc-11","dimensions":{"environment":"development"}}]'
+  export MOCK_SERVICES='{"svc-11":{"attributes":{"scope_identity":{"namespace":"nullplatform","name":"np-scope-99"}}}}'
+  link_context '{}'
+  run identities
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"scope_identity the scopes do not issue"* ]]
+}
+
+@test "link: a scope_identity in a system namespace is refused" {
+  np_scopes_stub
+  export MOCK_SCOPES='[{"id":11,"status":"active","instance_id":"svc-11","dimensions":{"environment":"development"}}]'
+  export MOCK_SERVICES='{"svc-11":{"attributes":{"scope_identity":{"namespace":"kube-system","name":"np-scope-11"}}}}'
+  link_context '{}'
+  run identities
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"in namespace 'kube-system', not the app's"* ]]
+}
+
+@test "link: a scope_identity outside the app's namespace is refused" {
+  np_scopes_stub
+  export MOCK_SCOPES='[{"id":11,"status":"active","instance_id":"svc-11","dimensions":{"environment":"development"}}]'
+  export MOCK_SERVICES='{"svc-11":{"attributes":{"scope_identity":{"namespace":"other-team","name":"np-scope-11"}}}}'
+  link_context '{}'
+  run identities
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"not the app's 'nullplatform'"* ]]
+}
+
+@test "link to a scope of another application is refused" {
+  np_scopes_stub
+  export MOCK_SCOPE='{"id":21,"application_id":999,"status":"active","instance_id":"svc-21","dimensions":{"environment":"production"}}'
+  export MOCK_SERVICES='{"svc-21":{"attributes":{"scope_identity":{"namespace":"nullplatform","name":"np-scope-21"}}}}'
+  export ACTION_SOURCE=link
+  export CONTEXT="{\"type\":\"create\",\"service\":$SERVICE,\"link\":{\"id\":\"l-2\",\"entity_nrn\":\"organization=1:account=2:namespace=3:application=123:scope=21\",\"attributes\":{}},\"parameters\":{}}"
+  run identities
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"belongs to application '999', not 123"* ]]
+}
+
+@test "link: an unlink resolves no identity" {
+  np_scopes_stub
+  export ACTION_SOURCE=link
+  export CONTEXT="{\"type\":\"delete\",\"service\":$SERVICE,\"link\":{\"id\":\"l-3\",\"entity_nrn\":\"organization=1:account=2:namespace=3:application=123\",\"dimensions\":{\"environment\":\"development\"},\"attributes\":{}},\"parameters\":{}}"
+  run identities
+  [ "$status" -eq 0 ]
+  [ "$(echo "$output" | jq -c .w)" = '[]' ]
+}
+
 # --- CMEK -------------------------------------------------------------------
 
 @test "service: the platform's KMS key encrypts created topics" {

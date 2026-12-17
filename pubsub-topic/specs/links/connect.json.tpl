@@ -160,7 +160,7 @@
           "title": "Granted To",
           "visibleOn": ["read"],
           "editableOn": [],
-          "description": "Workload Identity principal that got the access (auto-populated)",
+          "description": "Workload Identity principals that got the access (auto-populated)",
           "order": 12
         },
         "roles": {
