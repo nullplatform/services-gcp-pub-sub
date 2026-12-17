@@ -19,17 +19,13 @@ The worker runs as a Kubernetes service account through Workload Identity, with 
 
 Linked apps get access as their own identity, so only the linked app reaches the topic or its subscription. This **requires the scopes to run with `IAM.ENABLED: true` and `IAM.MODE: gke`** ([nullplatform/scopes](https://github.com/nullplatform/scopes), Kubernetes scope). The link grants to the Workload Identity principal of a Kubernetes service account, `principal://iam.googleapis.com/projects/<project number>/locations/global/workloadIdentityPools/<project id>.svc.id.goog/subject/ns/<namespace>/sa/<name>`, one per scope the link covers:
 
-- **A scope with an identity of its own** (the scopes run with `IAM.IDENTITY: scope`): the service account `np-scope-<scope id>`, read from the `scope_identity` attribute (`{namespace, name}`) of the scope's service. Only that name, in the app's namespace (`app_k8s_namespace` rendered for the scope), is accepted; any other value fails the link. A link to a scope accepts only a scope of the linking app.
-- **Any other scope:** the app's shared service account in the scope's environment, `np-<application id>-<environment>`, derived with the scopes' own rule:
-  - **Environment:** the value of the identity dimension, `environment` unless `identity_dimension` says otherwise. `identity_dimension` **has to be the same dimension the scopes' IAM (`IAM.MODE: gke`) names the service account by**.
-  - **Name:** `<environment>` is the dimension value in lowercase, which must be a DNS-1123 label; `np-<application id>-<environment>` must fit in 63 characters. Nothing is rewritten or truncated.
-  - **Namespace:** `app_k8s_namespace` (`values.yaml` or `PUBSUB_APP_K8S_NAMESPACE`), set to the scopes' `cluster.namespace`; `nullplatform` by default. A pattern such as `{.namespace.slug}` or `{.namespace.slug}-{.scope.dimensions.environment}` is rendered per scope with the scopes' own engine (`scripts/render_k8s_namespace`, ported from nullplatform/scopes `k8s/naming/resolve_names`).
+The identity of each scope is the one the scope publishes in the `scope_identity` attribute (`{namespace, name}`) of its service: the Kubernetes service account its pods run as, its own (`IAM.IDENTITY: scope`) or the one it shares with its application's scopes (`IAM.IDENTITY: application`). The link takes it as published and never derives an identity name: how identities are named is up to the scopes. It only checks that the value is a Kubernetes service account (namespace and name are DNS-1123 names) outside `default` and `kube-*`; anything else fails the link. A link to a scope accepts only a scope of the linking app. A scope that has published no identity yet (an older scopes version, or `IAM.MODE` other than `gke`) is left out with a warning.
 
 Which scopes a link covers:
 
 - **A link to a scope:** that scope only.
-- **A link to dimensions:** every scope of the app, not deleted or being deleted, whose dimensions include all of the link's (values compared lowercased). With no such scope yet, the shared identity of the link's environment, so a link can exist before its scopes; a link without that dimension then fails.
-- **Scopes created after the link:** a shared identity already has access, so a scope created later that runs as it needs nothing. A scope with an identity of its own gets access when the link is updated, which works out again which scopes it covers; a deleted scope loses it the same way (until then its binding stays, on a service account that no longer exists).
+- **A link to dimensions:** every scope of the app, not deleted or being deleted, whose dimensions include all of the link's (values compared lowercased). With no such scope yet, or none that has published an identity, the link grants nothing and warns, so a link can exist before its scopes.
+- **Scopes created after the link:** they get access when the link is updated, which works out again which scopes it covers and what they publish; a deleted scope loses it the same way (until then its binding stays, on a service account that no longer exists). Scopes that share one identity get one binding.
 
 The link records the principals it granted in `granted_to`.
 
@@ -88,12 +84,11 @@ Before acting, the link asks Pub/Sub which of those permissions the worker holds
   - encrypt and decrypt on `kms_key_name` for Pub/Sub's service agent, when set;
   - the roles on `imported_topics`;
   - object access on the tfstate bucket only under `pubsub-topic/`, unless another install already grants it (`grant_tfstate_access = false`).
-- Link settings: `app_k8s_namespace`, `identity_dimension` and `push_service_account` resolve from `values.yaml`, then the worker environment (`PUBSUB_APP_K8S_NAMESPACE`, `PUBSUB_IDENTITY_DIMENSION`, `PUBSUB_PUSH_SERVICE_ACCOUNT`), then the defaults (`nullplatform`, `environment`, none). `push_service_account` is the Google service account whose OIDC token push subscriptions attach to every request, so the endpoint can verify it comes from Pub/Sub; without it, push requests carry no token. To set them only in your IaC, pass them in the [`nullplatform/agent`](https://github.com/nullplatform/tofu-modules/tree/main/nullplatform/agent) module's `extra_envs`, and mount the agent's secret into this package's worker (the module hands its environment only to the `containers` worker):
+- Link settings: `push_service_account` resolves from `values.yaml`, then the worker environment (`PUBSUB_PUSH_SERVICE_ACCOUNT`), then none. It is the Google service account whose OIDC token push subscriptions attach to every request, so the endpoint can verify it comes from Pub/Sub; without it, push requests carry no token. To set it only in your IaC, pass it in the [`nullplatform/agent`](https://github.com/nullplatform/tofu-modules/tree/main/nullplatform/agent) module's `extra_envs`, and mount the agent's secret into this package's worker (the module hands its environment only to the `containers` worker):
 
   ```hcl
   extra_envs = {
-    PUBSUB_APP_K8S_NAMESPACE  = "{.namespace.slug}-{.scope.dimensions.environment}" # the scopes' cluster.namespace
-    PUBSUB_IDENTITY_DIMENSION = "environment"                                       # the scopes' IAM dimension
+    PUBSUB_PUSH_SERVICE_ACCOUNT = "pubsub-push@example-project.iam.gserviceaccount.com"
   }
 
   worker = {

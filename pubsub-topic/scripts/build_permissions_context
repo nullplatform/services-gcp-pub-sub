@@ -93,23 +93,17 @@ if [ "$STATE_MODE" = "import" ] && [ "$ACTION_TYPE" != "delete" ]; then
   fi
 fi
 
-# Who gets the access: the identities build_context resolved, one per scope
-# the link covers (its own service account, or the shared
-# np-<application id>-<environment>). An unlink needs none: destroy revokes
+# Who gets the access: the identities build_context resolved, the ones the
+# scopes the link covers publish. With none, the link holds no grant (a
+# link-update revokes the ones it had). An unlink needs none: destroy revokes
 # what the link's state holds, even after the scopes are gone.
 if [ "$ACTION_TYPE" = "delete" ]; then
   WORKLOAD_IDENTITIES='[]'
   echo "Link ${LINK_ID}: revoking its access on ${STATE_TOPIC} and deleting its subscription, if any"
 else
-  if [ "$(echo "${WORKLOAD_IDENTITIES:-[]}" | jq 'length')" -eq 0 ]; then
-    echo "ERROR: no identity to grant for link ${LINK_ID}" >&2
-    exit 1
-  fi
-  echo "Link ${LINK_ID}: ${LINK_ACCESS} on ${STATE_TOPIC} for $(echo "$WORKLOAD_IDENTITIES" | jq -r '[.[] | "\(.namespace)/\(.service_account)"] | join(", ")')"
+  WORKLOAD_IDENTITIES=${WORKLOAD_IDENTITIES:-[]}
+  echo "Link ${LINK_ID}: ${LINK_ACCESS} on ${STATE_TOPIC} for $(echo "$WORKLOAD_IDENTITIES" | jq -r 'if length == 0 then "no identity yet" else [.[] | "\(.namespace)/\(.service_account)"] | join(", ") end')"
   [[ "$LINK_ACCESS" == *subscribe ]] && echo "  subscription projects/${PROJECT_ID}/subscriptions/${LINK_SUBSCRIPTION_NAME} (${LINK_DELIVERY}${LINK_FILTER:+, filter: ${LINK_FILTER}})"
-  if [ "$(echo "$WORKLOAD_IDENTITIES" | jq '[.[] | select(.service_account | startswith("np-scope-") | not)] | length')" -gt 0 ]; then
-    echo "WARNING: a shared identity (np-<application id>-<environment>) works only if the app's scopes run with IAM.ENABLED=true and IAM.MODE=gke (nullplatform/scopes), so their pods use it. Otherwise the link succeeds and the app gets 403 on Pub/Sub. The access applies from the scopes' next deploy." >&2
-  fi
 fi
 
 mkdir -p "$OUTPUT_DIR"

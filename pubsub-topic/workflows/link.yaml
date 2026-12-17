@@ -1,6 +1,5 @@
 # Gives the scopes the link covers the link's access, through Workload
-# Identity: each scope's own Kubernetes service account (scope_identity), or
-# the app's shared np-<application id>-<environment>:
+# Identity: the Kubernetes service account each scope publishes (scope_identity):
 # publisher on the topic, a subscription of the link's own, or both. Then
 # writes who got what, and the subscription, to the link. No credential: the
 # app's Google client libraries use that identity.
@@ -65,8 +64,6 @@ steps:
       - name: LINK_SUBSCRIPTION_NAME
         type: environment
       - name: PUSH_SERVICE_ACCOUNT
-        type: environment
-      - name: LINK_ENVIRONMENT
         type: environment
       - name: APP_K8S_NAMESPACE
         type: environment

@@ -28,7 +28,7 @@ variable "workload_identities" {
     service_account = string
   }))
   default     = []
-  description = "Kubernetes service accounts of the scopes the link covers: each scope's own (np-scope-<scope id>, IAM.IDENTITY scope) or the app's shared one in the scope's environment (np-<application id>-<environment>), created by the scopes with IAM.MODE gke. Empty on unlink: destroy works from the state."
+  description = "Kubernetes service accounts of the scopes the link covers, as each scope publishes it in scope_identity (nullplatform/scopes with IAM.MODE gke). Empty on unlink, and when no covered scope has published one."
 }
 
 variable "subscription_name" {

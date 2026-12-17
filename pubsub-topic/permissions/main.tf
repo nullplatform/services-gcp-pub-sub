@@ -1,7 +1,6 @@
-# A link gives the scopes it covers access through Workload Identity: each
-# scope's own Kubernetes service account (np-scope-<scope id>) or the app's
-# shared one in the scope's environment (np-<application id>-<environment>);
-# build_context resolves which. No Google service account and no key. The
+# A link gives the scopes it covers access through Workload Identity: the
+# Kubernetes service account each scope publishes in scope_identity, as
+# build_context resolves it. No Google service account and no key. The
 # binding may precede the service account: GCP accepts a principal that does
 # not exist yet, and access starts when the scopes use it.
 #

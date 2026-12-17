@@ -60,7 +60,7 @@
             { "const": "subscribe", "title": "Subscribe" },
             { "const": "publish-subscribe", "title": "Publish and subscribe" }
           ],
-          "description": "Publish grants roles/pubsub.publisher on the topic. Subscribe creates a subscription of this link's own and grants roles/pubsub.subscriber on it. Granted to the app's Kubernetes service account in the link's environment, np-<application id>-<environment> (Workload Identity; the scopes need IAM.MODE gke).",
+          "description": "Publish grants roles/pubsub.publisher on the topic. Subscribe creates a subscription of this link's own and grants roles/pubsub.subscriber on it. Granted to the Kubernetes service account each scope the link covers publishes as its identity (Workload Identity; the scopes need IAM.MODE gke).",
           "editableOn": ["create", "update"],
           "order": 1
         },
