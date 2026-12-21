@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.0.2](https://github.com/nullplatform/services-gcp-pub-sub/compare/v1.0.1...v1.0.2) (2026-12-21)
+
+
+### Bug Fixes
+
+* **deps:** bump nullplatform/scopes/worker-bridge from 2.0.9 to 2.0.10 ([#8](https://github.com/nullplatform/services-gcp-pub-sub/issues/8)) ([3581569](https://github.com/nullplatform/services-gcp-pub-sub/commit/3581569b09947295de68582c45290c186d56b1ed))
+
 ## [1.0.1](https://github.com/nullplatform/services-gcp-pub-sub/compare/v1.0.0...v1.0.1) (2026-12-16)
 
 
