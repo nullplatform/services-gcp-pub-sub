@@ -45,13 +45,21 @@ if [[ ! "$SERVICE_ID" =~ ^[A-Za-z0-9-]+$ ]]; then
   exit 1
 fi
 
+ACTION_TYPE=$(echo "$CONTEXT" | jq -r '.type // ""')
+# A delete carries the specification's defaults as its parameters, not the
+# service's values: only the stored attributes describe what to remove.
+ACTION_PARAMS=$(echo "$CONTEXT" | jq -c '.parameters // {}')
+if [ "$ACTION_TYPE" = "delete" ]; then
+  ACTION_PARAMS='{}'
+fi
+
 # Stored attributes merged with this action's parameters; parameters win.
-SERVICE_ATTRS=$(echo "$CONTEXT" | jq -c '(.service.attributes // {}) * (.parameters // {})')
+SERVICE_ATTRS=$(echo "$CONTEXT" | jq -c --argjson params "$ACTION_PARAMS" '(.service.attributes // {}) * $params')
 STORED_ATTRS=$(echo "$CONTEXT" | jq -c '.service.attributes // {}')
 # On create the platform already holds the specification's defaults in
 # .service.attributes (mode "create", an empty existing_topic): nothing is
 # fixed yet, so the action's parameters decide.
-if [ "$(echo "$CONTEXT" | jq -r '.type // ""')" = "create" ]; then
+if [ "$ACTION_TYPE" = "create" ]; then
   STORED_ATTRS='{}'
 fi
 
@@ -71,7 +79,7 @@ if [[ ! "$MODE" =~ ^(create|import)$ ]]; then
   echo "ERROR: invalid mode '${MODE}' (create or import)" >&2
   exit 1
 fi
-REQUESTED_MODE=$(echo "$CONTEXT" | jq -r '.parameters.mode // ""')
+REQUESTED_MODE=$(echo "$ACTION_PARAMS" | jq -r '.mode // ""')
 if [ -n "$STORED_MODE" ] && [ -n "$REQUESTED_MODE" ] && [ "$REQUESTED_MODE" != "$STORED_MODE" ]; then
   echo "ERROR: the service was created with mode '${STORED_MODE}'; it cannot change to '${REQUESTED_MODE}'. Create another service instead." >&2
   exit 1
@@ -101,7 +109,7 @@ if [ "$MODE" = "create" ]; then
   fi
 else
   EXISTING_TOPIC=$(first_non_empty "$STORED_TOPIC" "$(echo "$SERVICE_ATTRS" | jq -r '.existing_topic // ""')")
-  REQUESTED_TOPIC=$(echo "$CONTEXT" | jq -r '.parameters.existing_topic // ""')
+  REQUESTED_TOPIC=$(echo "$ACTION_PARAMS" | jq -r '.existing_topic // ""')
   if [ -n "$STORED_TOPIC" ] && [ -n "$REQUESTED_TOPIC" ] && [ "$REQUESTED_TOPIC" != "$STORED_TOPIC" ]; then
     echo "ERROR: the service imports '${STORED_TOPIC}'; it cannot change to '${REQUESTED_TOPIC}'. Create another service instead." >&2
     exit 1
@@ -167,8 +175,10 @@ if [[ ! "$LOCATION" =~ ^[a-z0-9-]+$ ]]; then
   exit 1
 fi
 
-# Import: only topics the platform allows (scripts/import_policy).
-if [ "$MODE" = "import" ]; then
+# Import: only topics the platform allows (scripts/import_policy). A delete
+# is not checked: it removes the service's state and never the topic, and a
+# topic no longer allowed must not keep its service from being deleted.
+if [ "$MODE" = "import" ] && [ "$ACTION_TYPE" != "delete" ]; then
   # shellcheck source=/dev/null
   source "$SERVICE_PATH/scripts/import_policy"
   if ! import_allowed "$EXISTING_TOPIC" "$PROJECT_ID" "$VALUES"; then
