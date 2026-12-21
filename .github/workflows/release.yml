@@ -34,7 +34,7 @@ jobs:
     permissions:
       contents: read
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@v7.0.1
       # Template placeholders look valid, so nothing else stops a release that would
       # publish them to the catalog: name, selectors, image_name, the my-* directory.
       - name: Check the template placeholders are gone
