@@ -120,6 +120,33 @@ link_context() { # <parameters> [stored link attributes]
   [[ "$output" == *"cannot change to 'import'"* ]]
 }
 
+@test "service: delete of an imported service keeps its mode and topic over the defaults it is sent" {
+  # The platform sends a delete with the specification's defaults as parameters.
+  service_context '{"mode":"create","existing_topic":"","restrict_to_region":true,"message_retention_days":0}' '{"mode":"import","existing_topic":"projects/other-project/topics/payments","topic_id":"projects/other-project/topics/payments"}' delete
+  run tofu_vars
+  [ "$status" -eq 0 ]
+  [ "$(echo "$output" | jq -r .mode)" = "import" ]
+  [ "$(echo "$output" | jq -r .existing_topic)" = "projects/other-project/topics/payments" ]
+  [ "$(echo "$output" | jq -r .topic_name)" = "" ]
+}
+
+@test "service: delete of a created service keeps its stored topic" {
+  service_context '{"mode":"create","existing_topic":""}' '{"mode":"create","topic_id":"projects/acme-project/topics/np-ps-old-name-3f887d63"}' delete
+  run tofu_vars
+  [ "$status" -eq 0 ]
+  [ "$(echo "$output" | jq -r .mode)" = "create" ]
+  [ "$(echo "$output" | jq -r .topic_name)" = "np-ps-old-name-3f887d63" ]
+}
+
+@test "service: delete of an imported topic no longer allowed still proceeds" {
+  # A topic of the platform's project without the import label: refused on
+  # create, but its service can still be deleted.
+  service_context '{"mode":"create","existing_topic":""}' '{"mode":"import","existing_topic":"projects/acme-project/topics/payments","topic_id":"projects/acme-project/topics/payments"}' delete
+  run tofu_vars
+  [ "$status" -eq 0 ]
+  [ "$(echo "$output" | jq -r .existing_topic)" = "projects/acme-project/topics/payments" ]
+}
+
 @test "service: a stored project that differs from the configuration is refused" {
   service_context '{}' '{"mode":"create","project_id":"another-project","topic_id":"projects/another-project/topics/np-ps-order-events-3f887d63"}' update
   run tofu_vars
