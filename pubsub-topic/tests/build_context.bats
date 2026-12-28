@@ -41,9 +41,9 @@ service_context() { # <parameters> [stored attributes] [type]
   svc=$(echo "$SERVICE" | jq -c --argjson a "$stored" '.attributes = $a')
   export CONTEXT="{\"type\":\"${3:-create}\",\"service\":$svc,\"parameters\":$1}"
 }
-link_context() { # <parameters> [stored link attributes]
+link_context() { # <parameters> [stored link attributes] [type]
   export ACTION_SOURCE=link
-  export CONTEXT="{\"type\":\"create\",\"service\":$SERVICE,\"link\":{\"id\":\"9a1b2c3d-0000-4000-8000-000000000001\",\"entity_nrn\":\"organization=1:account=2:namespace=3:application=123\",\"dimensions\":{\"environment\":\"development\"},\"attributes\":${2:-$1}},\"parameters\":$1}"
+  export CONTEXT="{\"type\":\"${3:-create}\",\"service\":$SERVICE,\"link\":{\"id\":\"9a1b2c3d-0000-4000-8000-000000000001\",\"entity_nrn\":\"organization=1:account=2:namespace=3:application=123\",\"dimensions\":{\"environment\":\"development\"},\"attributes\":${2:-$1}},\"parameters\":$1}"
 }
 
 # --- service ----------------------------------------------------------------
@@ -222,6 +222,24 @@ link_context() { # <parameters> [stored link attributes]
   [ "$status" -eq 0 ]
   [ "$(echo "$output" | jq -r .filter)" = 'attributes.type = "order"' ]
   [ "$(echo "$output" | jq -r .ordering)" = "true" ]
+}
+
+@test "link: unlink from an imported topic no longer allowed still proceeds" {
+  # A topic of the platform's project without the import label: the unlink
+  # removes the link's own access and subscription, never the topic.
+  SERVICE=$(echo "$SERVICE" | jq -c '.attributes = {"mode":"import","existing_topic":"projects/acme-project/topics/payments","topic_id":"projects/acme-project/topics/payments"}')
+  link_context '{"access":"subscribe"}' '{"access":"subscribe"}' delete
+  run link_vars
+  [ "$status" -eq 0 ]
+  [ "$(echo "$output" | jq -r .access)" = "subscribe" ]
+}
+
+@test "link: a new link to an imported topic no longer allowed is refused" {
+  SERVICE=$(echo "$SERVICE" | jq -c '.attributes = {"mode":"import","existing_topic":"projects/acme-project/topics/payments","topic_id":"projects/acme-project/topics/payments"}')
+  link_context '{"access":"subscribe"}'
+  run link_vars
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"only topics labeled nullplatform-importable=true"* ]]
 }
 
 @test "link: a link without the environment dimension fails" {
