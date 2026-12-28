@@ -14,7 +14,9 @@ locals {
 
 # Topics and subscriptions in the install's project: create, update, delete and
 # set their IAM policy (the links grant on them), attach subscriptions to the
-# topics, and read the project number for the Workload Identity principals.
+# topics, publish on the links' dead-letter topics (a subscription with a
+# dead-letter policy needs it from its caller), and read the project number for
+# the Workload Identity principals.
 # Not limited by name (np-ps-*): pending to confirm that Pub/Sub honors
 # resource.name IAM conditions before adding one.
 resource "google_project_iam_custom_role" "pubsub_manager" {
@@ -30,6 +32,7 @@ resource "google_project_iam_custom_role" "pubsub_manager" {
     "pubsub.topics.getIamPolicy",
     "pubsub.topics.setIamPolicy",
     "pubsub.topics.attachSubscription",
+    "pubsub.topics.publish",
     "pubsub.subscriptions.create",
     "pubsub.subscriptions.delete",
     "pubsub.subscriptions.get",
