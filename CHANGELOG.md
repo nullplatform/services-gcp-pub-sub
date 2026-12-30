@@ -1,5 +1,14 @@
 # Changelog
 
+## [1.0.3](https://github.com/nullplatform/services-gcp-pub-sub/compare/v1.0.2...v1.0.3) (2026-12-30)
+
+
+### Bug Fixes
+
+* let an imported topic's service be deleted ([85a8aac](https://github.com/nullplatform/services-gcp-pub-sub/commit/85a8aac1306e8e663e0919f70fd9816b810fe17d))
+* let the worker create subscriptions with a dead-letter topic ([7e6c88c](https://github.com/nullplatform/services-gcp-pub-sub/commit/7e6c88c1cfafc8b26b2cab276e2260875d6a2629))
+* let the worker create subscriptions with a dead-letter topic ([8a8e56a](https://github.com/nullplatform/services-gcp-pub-sub/commit/8a8e56a108ee7611a3eeddc3f7796b616141fe40))
+
 ## [1.0.2](https://github.com/nullplatform/services-gcp-pub-sub/compare/v1.0.1...v1.0.2) (2026-12-21)
 
 
