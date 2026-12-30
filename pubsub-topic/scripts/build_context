@@ -319,9 +319,8 @@ if [ "${ACTION_SOURCE:-}" = "link" ]; then
 
   # Who gets the access: the identity each scope the link covers runs as, as
   # the scope publishes it in its service's attributes, scope_identity
-  # {namespace, name} (nullplatform/scopes, IAM.MODE gke): its own Kubernetes
-  # service account or the one it shares with its application's scopes. The
-  # link never derives an identity name: how identities are named is up to the
+  # {namespace, name} (nullplatform/scopes, IAM.MODE gke): the Kubernetes
+  # service account its pods run as. The link never derives an identity name: how identities are named is up to the
   # scopes. A link to a scope covers that scope; a link to dimensions covers
   # every scope of the app whose dimensions include the link's. A scope that has
   # published no identity yet is left out with a warning; it is granted when the
